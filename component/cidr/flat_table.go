@@ -1,7 +1,6 @@
 package cidr
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,7 +12,7 @@ import (
 
 const (
 	flatCIDRHeaderSize = 16
-	flatCIDRRecordSize = 32 // [16]byte from + [16]byte to (canonical 16-byte IPv6 / v4-in-v6)
+	flatCIDRRecordSize = 32 // [16]byte from + [16]byte to (canonical 16-byte big-endian IPv6 / v4-in-v6)
 	flatCIDRVersion    = 1
 )
 
@@ -25,6 +24,22 @@ var flatCIDRMagic = [4]byte{'F', 'C', 'I', 'D'}
 type FlatCIDRTable struct {
 	data  []byte
 	count int
+}
+
+func cmp128(aHi, aLo, bHi, bLo uint64) int {
+	if aHi != bHi {
+		if aHi < bHi {
+			return -1
+		}
+		return 1
+	}
+	if aLo != bLo {
+		if aLo < bLo {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // EncodeFlatIPSet serializes an IpCidrSet into the flat, pointer-free binary
@@ -43,21 +58,25 @@ func EncodeFlatIPSet(set *IpCidrSet) ([]byte, error) {
 	}
 
 	type rawRange struct {
-		from [16]byte
-		to   [16]byte
+		fromHi, fromLo uint64
+		toHi, toLo     uint64
 	}
 	records := make([]rawRange, 0, len(merged.rr))
 	for _, r := range merged.rr {
+		from := r.From().Unmap().As16()
+		to := r.To().Unmap().As16()
 		records = append(records, rawRange{
-			from: r.From().Unmap().As16(),
-			to:   r.To().Unmap().As16(),
+			fromHi: binary.BigEndian.Uint64(from[0:8]),
+			fromLo: binary.BigEndian.Uint64(from[8:16]),
+			toHi:   binary.BigEndian.Uint64(to[0:8]),
+			toLo:   binary.BigEndian.Uint64(to[8:16]),
 		})
 	}
 	slices.SortFunc(records, func(a, b rawRange) int {
-		if c := bytes.Compare(a.from[:], b.from[:]); c != 0 {
+		if c := cmp128(a.fromHi, a.fromLo, b.fromHi, b.fromLo); c != 0 {
 			return c
 		}
-		return bytes.Compare(a.to[:], b.to[:])
+		return cmp128(a.toHi, a.toLo, b.toHi, b.toLo)
 	})
 
 	count := len(records)
@@ -68,8 +87,11 @@ func EncodeFlatIPSet(set *IpCidrSet) ([]byte, error) {
 
 	off := flatCIDRHeaderSize
 	for _, rec := range records {
-		copy(out[off:off+16], rec.from[:])
-		copy(out[off+16:off+32], rec.to[:])
+		dst := out[off : off+flatCIDRRecordSize]
+		binary.BigEndian.PutUint64(dst[0:8], rec.fromHi)
+		binary.BigEndian.PutUint64(dst[8:16], rec.fromLo)
+		binary.BigEndian.PutUint64(dst[16:24], rec.toHi)
+		binary.BigEndian.PutUint64(dst[24:32], rec.toLo)
 		off += flatCIDRRecordSize
 	}
 	return out, nil
@@ -93,18 +115,21 @@ func LoadFlatCIDRTable(data []byte) (*FlatCIDRTable, error) {
 		return nil, fmt.Errorf("flat cidr table length mismatch: got %d, want %d", len(data), expected)
 	}
 
-	var prevTo []byte
+	var prevToHi, prevToLo uint64
 	for i := 0; i < count; i++ {
 		off := flatCIDRHeaderSize + i*flatCIDRRecordSize
-		from := data[off : off+16]
-		to := data[off+16 : off+32]
-		if bytes.Compare(from, to) > 0 {
+		rec := data[off : off+flatCIDRRecordSize]
+		fHi := binary.BigEndian.Uint64(rec[0:8])
+		fLo := binary.BigEndian.Uint64(rec[8:16])
+		tHi := binary.BigEndian.Uint64(rec[16:24])
+		tLo := binary.BigEndian.Uint64(rec[24:32])
+		if cmp128(fHi, fLo, tHi, tLo) > 0 {
 			return nil, fmt.Errorf("flat cidr table record %d has from > to", i)
 		}
-		if prevTo != nil && bytes.Compare(prevTo, from) >= 0 {
+		if i > 0 && cmp128(prevToHi, prevToLo, fHi, fLo) >= 0 {
 			return nil, fmt.Errorf("flat cidr table records %d and %d are unsorted or overlapping", i-1, i)
 		}
-		prevTo = to
+		prevToHi, prevToLo = tHi, tLo
 	}
 
 	return &FlatCIDRTable{
@@ -125,25 +150,28 @@ func (t *FlatCIDRTable) IsEmpty() bool {
 }
 
 // IsContain performs a zero-allocation O(log N) binary search over the flat
-// sorted byte table.
+// sorted byte table using direct big-endian uint64 (hi, lo) comparisons.
 func (t *FlatCIDRTable) IsContain(ip netip.Addr) bool {
 	if t == nil || t.count == 0 || !ip.IsValid() {
 		return false
 	}
 	key := ip.Unmap().As16()
-	keySlice := key[:]
+	kHi := binary.BigEndian.Uint64(key[0:8])
+	kLo := binary.BigEndian.Uint64(key[8:16])
 
+	data := t.data
 	lo, hi := 0, t.count
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		off := flatCIDRHeaderSize + mid*flatCIDRRecordSize
-		from := t.data[off : off+16]
-		if bytes.Compare(keySlice, from) < 0 {
+		rec := data[off : off+flatCIDRRecordSize]
+		fHi := binary.BigEndian.Uint64(rec[0:8])
+		if kHi < fHi || (kHi == fHi && kLo < binary.BigEndian.Uint64(rec[8:16])) {
 			hi = mid
 			continue
 		}
-		to := t.data[off+16 : off+32]
-		if bytes.Compare(keySlice, to) > 0 {
+		tHi := binary.BigEndian.Uint64(rec[16:24])
+		if kHi > tHi || (kHi == tHi && kLo > binary.BigEndian.Uint64(rec[24:32])) {
 			lo = mid + 1
 			continue
 		}
