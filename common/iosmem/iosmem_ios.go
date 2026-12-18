@@ -3,6 +3,6 @@
 package iosmem
 
 func init() {
-	DefaultGate.SetBudget(DefaultPayloadBudgetBytes)
+	DefaultGovernor.SetBaseBudget(DefaultPayloadBudgetBytes)
 	DefaultGovernor.Configure(DefaultGoMemLimitBytes, DefaultGoGCPercent)
 }

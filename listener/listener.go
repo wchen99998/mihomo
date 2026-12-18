@@ -62,6 +62,7 @@ var (
 
 	LastTunConf  LC.Tun
 	LastTuicConf LC.TuicServer
+	lastTunErr   error
 )
 
 type Ports struct {
@@ -75,10 +76,19 @@ type Ports struct {
 }
 
 func GetTunConf() LC.Tun {
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	if tunLister == nil {
 		return LastTunConf
 	}
 	return tunLister.Config()
+}
+
+// LastTunError returns the error from the most recent ReCreateTun call, if any.
+func LastTunError() error {
+	tunMux.Lock()
+	defer tunMux.Unlock()
+	return lastTunErr
 }
 
 func GetTuicConf() LC.TuicServer {
@@ -496,42 +506,50 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 }
 
 func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+	_ = ReCreateTunWithError(tunConf, tunnel)
+}
+
+func ReCreateTunWithError(tunConf LC.Tun, tunnel C.Tunnel) error {
 	tunConf.Sort()
 
 	tunMux.Lock()
-	defer func() {
-		LastTunConf = tunConf
-		tunMux.Unlock()
-	}()
-
 	var err error
 	defer func() {
 		if err != nil {
 			log.Errorln("Start TUN listening error: %s", err.Error())
-			tunConf.Enable = false
+			LastTunConf = LC.Tun{}
+			lastTunErr = err
+		} else {
+			LastTunConf = tunConf
+			lastTunErr = nil
 		}
+		tunMux.Unlock()
 	}()
 
-	if tunConf.Equal(LastTunConf) {
+	// Only skip recreation when the live listener state matches tunConf.Enable;
+	// after Cleanup() tears down tunLister, an unchanged enabled config MUST recreate TUN.
+	if tunConf.Equal(LastTunConf) && ((!tunConf.Enable && tunLister == nil) || (tunConf.Enable && tunLister != nil)) {
 		if tunLister != nil { // some default value in dialer maybe changed when config reload, reset at here
 			tunLister.OnReload()
 		}
-		return
+		return nil
 	}
 
 	closeTunListener()
 
 	if !tunConf.Enable {
-		return
+		return nil
 	}
 
-	lister, err := sing_tun.New(tunConf, tunnel)
+	var lister *sing_tun.Listener
+	lister, err = sing_tun.New(tunConf, tunnel)
 	if err != nil {
-		return
+		return err
 	}
 	tunLister = lister
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+	return nil
 }
 
 func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
@@ -725,5 +743,25 @@ func closeTunListener() {
 }
 
 func Cleanup() {
+	tunMux.Lock()
 	closeTunListener()
+	LastTunConf = LC.Tun{}
+	lastTunErr = nil
+	tunMux.Unlock()
+}
+
+// CleanupAll closes the TUN listener and all TCP/UDP/inbound listeners so an
+// in-process session restart starts from a clean slate with no lingering sockets.
+func CleanupAll() {
+	Cleanup()
+	ReCreateHTTP(0, nil)
+	ReCreateSocks(0, nil)
+	ReCreateRedir(0, nil)
+	ReCreateTProxy(0, nil)
+	ReCreateMixed(0, nil)
+	ReCreateShadowSocks("", nil)
+	ReCreateVmess("", nil)
+	ReCreateTuic(LC.TuicServer{}, nil)
+	PatchTunnel(nil, nil)
+	PatchInboundListeners(nil, nil, true)
 }

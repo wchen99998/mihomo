@@ -194,6 +194,8 @@ func NewGovernor(gate *AdmissionGate) *Governor {
 }
 
 // Configure sets baseline Go GC/memory limits and applies them immediately.
+// It preserves the immutable configured baseBudget so repeated Configure calls
+// while under Low Power Mode or memory pressure never shrink the budget geometrically.
 func (g *Governor) Configure(memLimitBytes int64, gcPercent int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -203,9 +205,27 @@ func (g *Governor) Configure(memLimitBytes int64, gcPercent int) {
 	if gcPercent > 0 {
 		g.baseGC = gcPercent
 	}
-	g.baseBudget = g.gate.Budget()
+	if g.baseBudget <= 0 {
+		g.baseBudget = DefaultPayloadBudgetBytes
+	}
 	g.configured = true
 	g.applyTierLocked()
+}
+
+// SetBaseBudget updates the immutable normal-tier admission budget and re-applies
+// the active pressure/thermal scaling factor from that base.
+func (g *Governor) SetBaseBudget(budgetBytes int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if budgetBytes <= 0 {
+		budgetBytes = DefaultPayloadBudgetBytes
+	}
+	g.baseBudget = budgetBytes
+	if g.configured {
+		g.applyTierLocked()
+	} else {
+		g.gate.SetBudget(budgetBytes)
+	}
 }
 
 func (g *Governor) RegisterShedHook(fn func(PressureLevel)) func() {

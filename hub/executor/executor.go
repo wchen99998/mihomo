@@ -634,7 +634,7 @@ func StopSession() {
 
 	ntp.ReCreateNTPService("", 0, "", nil, false)
 	dns.ReCreateServer("", nil, nil)
-	listener.Cleanup()
+	listener.CleanupAll()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
 	resolver.ResetConnection()

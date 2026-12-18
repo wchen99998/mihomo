@@ -95,6 +95,21 @@ func TestGovernorPressureAndShedHook(t *testing.T) {
 	if gate.Budget() != DefaultPayloadBudgetBytes {
 		t.Fatalf("expected restored budget on normal, got %d", gate.Budget())
 	}
+
+	// Regression test (P1-8): repeated Configure() calls while Low Power Mode is
+	// active must compute from immutable baseBudget and never shrink geometrically.
+	gov.OnThermalPower(0, true)
+	expectedLPM := (DefaultPayloadBudgetBytes * 3) / 4
+	for i := 0; i < 5; i++ {
+		gov.Configure(DefaultGoMemLimitBytes, DefaultGoGCPercent)
+		if got := gate.Budget(); got != expectedLPM {
+			t.Fatalf("iteration %d: budget drifted under LPM: got %d, want %d", i, got, expectedLPM)
+		}
+	}
+	gov.OnThermalPower(0, false)
+	if got := gate.Budget(); got != DefaultPayloadBudgetBytes {
+		t.Fatalf("expected full baseBudget after clearing LPM, got %d", got)
+	}
 }
 
 // TestCryptoInitDoesNotDirty32MiBFIPSDRBG verifies that standard AES-GCM + SHA256
