@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -174,7 +175,11 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 	}
 
 	if option.HeartbeatInterval <= 0 {
-		option.HeartbeatInterval = 10000
+		if runtime.GOOS == "ios" {
+			option.HeartbeatInterval = 0
+		} else {
+			option.HeartbeatInterval = 10000
+		}
 	}
 
 	udpRelayMode := tuic.QUIC
@@ -223,13 +228,19 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		MaxDatagramFrameSize:           int64(option.MaxDatagramFrameSize),
 		EnableDatagrams:                true,
 	}
+	defaultStreamWin := uint64(tuic.DefaultStreamReceiveWindow)
+	defaultConnWin := uint64(tuic.DefaultConnectionReceiveWindow)
+	if runtime.GOOS == "ios" {
+		defaultStreamWin = 1 << 20 // 1 MiB stream cap for 50 MB Jetsam
+		defaultConnWin = 4 << 20   // 4 MiB connection cap for 50 MB Jetsam
+	}
 	if option.ReceiveWindowConn == 0 {
-		quicConfig.InitialStreamReceiveWindow = tuic.DefaultStreamReceiveWindow / 10
-		quicConfig.MaxStreamReceiveWindow = tuic.DefaultStreamReceiveWindow
+		quicConfig.InitialStreamReceiveWindow = defaultStreamWin / 10
+		quicConfig.MaxStreamReceiveWindow = defaultStreamWin
 	}
 	if option.ReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
-		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
+		quicConfig.InitialConnectionReceiveWindow = defaultConnWin / 10
+		quicConfig.MaxConnectionReceiveWindow = defaultConnWin
 	}
 
 	if len(option.Ip) > 0 {

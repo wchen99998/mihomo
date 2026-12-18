@@ -1,4 +1,4 @@
-//go:build !darwin && !linux && !windows && (!freebsd || !amd64)
+//go:build (!darwin || ios) && !linux && !windows && (!freebsd || !amd64)
 
 package process
 

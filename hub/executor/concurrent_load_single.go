@@ -1,4 +1,4 @@
-//go:build mips || mipsle
+//go:build mips || mipsle || (ios && ios_ne)
 
 package executor
 

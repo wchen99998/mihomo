@@ -79,7 +79,7 @@ type ListenerHandler struct {
 var emptyAddressSet = []*netipx.IPSet{{}}
 
 func CalculateInterfaceName(name string) (tunName string) {
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 		tunName = "utun"
 	} else if name != "" {
 		tunName = name
@@ -120,7 +120,7 @@ func checkTunName(tunName string) (ok bool) {
 			log.Warnln("[TUN] Unsupported tunName(%s) in %s, force regenerate by ourselves.", tunName, runtime.GOOS)
 		}
 	}()
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 		if len(tunName) <= 4 {
 			return false
 		}
@@ -192,7 +192,11 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	})
 	tunMTU := options.MTU
 	if tunMTU == 0 {
-		tunMTU = 9000
+		if runtime.GOOS == "ios" {
+			tunMTU = 4064
+		} else {
+			tunMTU = 9000
+		}
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {

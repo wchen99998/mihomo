@@ -2,6 +2,7 @@ package statistic
 
 import (
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -13,6 +14,12 @@ var DefaultManager *Manager
 
 func init() {
 	DefaultManager = newManager(time.Second)
+	if runtime.GOOS == "ios" {
+		// On iOS NE, UI pulls totals on demand via foreground RPC; avoid waking
+		// a 1 Hz sampler goroutine on every transferred byte.
+		DefaultManager.disableSampler = true
+		return
+	}
 	go DefaultManager.handle()
 }
 
@@ -51,6 +58,7 @@ type Manager struct {
 	downloadBlip   atomic.Int64
 	memory         atomic.Uint64
 	active         atomic.Bool
+	disableSampler bool
 	wakeCh         chan struct{}
 	stopCh         chan struct{}
 	sampleInterval time.Duration
@@ -79,7 +87,7 @@ func (m *Manager) Range(f func(c Tracker) bool) {
 }
 
 func (m *Manager) ensureSamplerRunning() {
-	if m.wakeCh == nil {
+	if m.disableSampler || m.wakeCh == nil {
 		return
 	}
 	if !m.active.Load() && m.active.CompareAndSwap(false, true) {

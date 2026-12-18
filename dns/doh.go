@@ -80,12 +80,16 @@ func newDoHClient(urlString string, r resolver.Resolver, preferH3 bool, params m
 		httpVersions = []C.HTTPVersion{C.HTTPVersion3}
 	}
 
+	quicKeepAlive := QUICKeepAlivePeriod
+	if runtime.GOOS == "ios" {
+		quicKeepAlive = 0
+	}
 	doh := &dnsOverHTTPS{
 		url:    u,
 		addr:   u.String(),
 		dialer: newDNSDialer(r, proxyAdapter, proxyName),
 		quicConfig: &quic.Config{
-			KeepAlivePeriod: QUICKeepAlivePeriod,
+			KeepAlivePeriod: quicKeepAlive,
 			TokenStore:      newQUICTokenStore(),
 		},
 		httpVersions: httpVersions,

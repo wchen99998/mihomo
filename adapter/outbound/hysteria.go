@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -180,12 +181,16 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 	}
 	tlsClientConfig := tlsConfig
 
+	keepAlivePeriod := 10 * time.Second
+	if runtime.GOOS == "ios" {
+		keepAlivePeriod = 0
+	}
 	quicConfig := &quic.Config{
 		InitialStreamReceiveWindow:     uint64(option.ReceiveWindowConn),
 		MaxStreamReceiveWindow:         uint64(option.ReceiveWindowConn),
 		InitialConnectionReceiveWindow: uint64(option.ReceiveWindow),
 		MaxConnectionReceiveWindow:     uint64(option.ReceiveWindow),
-		KeepAlivePeriod:                10 * time.Second,
+		KeepAlivePeriod:                keepAlivePeriod,
 		DisablePathMTUDiscovery:        option.DisableMTUDiscovery,
 		EnableDatagrams:                true,
 	}
@@ -199,13 +204,19 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 		option.HopInterval = DefaultHopInterval
 	}
 	hopInterval := time.Duration(int64(option.HopInterval)) * time.Second
-	if option.ReceiveWindow == 0 {
-		quicConfig.InitialStreamReceiveWindow = DefaultStreamReceiveWindow / 10
-		quicConfig.MaxStreamReceiveWindow = DefaultStreamReceiveWindow
+	defaultStreamWin := uint64(DefaultStreamReceiveWindow)
+	defaultConnWin := uint64(DefaultConnectionReceiveWindow)
+	if runtime.GOOS == "ios" {
+		defaultStreamWin = 1 << 20 // 1 MiB stream cap for 50 MB Jetsam
+		defaultConnWin = 4 << 20   // 4 MiB connection cap for 50 MB Jetsam
+	}
+	if option.ReceiveWindowConn == 0 {
+		quicConfig.InitialStreamReceiveWindow = defaultStreamWin / 10
+		quicConfig.MaxStreamReceiveWindow = defaultStreamWin
 	}
 	if option.ReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = DefaultConnectionReceiveWindow / 10
-		quicConfig.MaxConnectionReceiveWindow = DefaultConnectionReceiveWindow
+		quicConfig.InitialConnectionReceiveWindow = defaultConnWin / 10
+		quicConfig.MaxConnectionReceiveWindow = defaultConnWin
 	}
 	if !quicConfig.DisablePathMTUDiscovery && pmtud_fix.DisablePathMTUDiscovery {
 		log.Infoln("hysteria: Path MTU Discovery is not yet supported on this platform")

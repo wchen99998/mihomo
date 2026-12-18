@@ -1,4 +1,4 @@
-//go:build 386 || amd64 || arm64 || arm64be
+//go:build (386 || amd64 || arm64 || arm64be) && !(ios && ios_ne)
 
 package executor
 

@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/common/iosmem"
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
@@ -42,12 +43,25 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp/ntp"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 var (
-	mux          sync.Mutex
-	shuttingDown bool
+	mux           sync.Mutex
+	shuttingDown  bool
+	shedHookOnce  sync.Once
 )
+
+func ensureShedHook() {
+	shedHookOnce.Do(func() {
+		iosmem.DefaultGovernor.RegisterShedHook(func(level iosmem.PressureLevel) {
+			if level >= iosmem.PressureWarning {
+				resolver.ClearCache()
+				resolver.ResetConnection()
+			}
+		})
+	})
+}
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -87,6 +101,7 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 
 // ApplyConfig dispatch configure to all parts without ExternalController
 func ApplyConfig(cfg *config.Config, force bool) {
+	ensureShedHook()
 	mux.Lock()
 	defer mux.Unlock()
 	if shuttingDown {
@@ -345,8 +360,31 @@ func retireReplacedProviders(oldProviders, newProviders map[string]P.ProxyProvid
 	}
 }
 
+func retireReplacedRuleProviders(oldProviders, newProviders map[string]P.RuleProvider) {
+	if len(oldProviders) == 0 {
+		return
+	}
+	active := make(map[P.RuleProvider]struct{}, len(newProviders))
+	for _, pd := range newProviders {
+		if pd != nil {
+			active[pd] = struct{}{}
+		}
+	}
+	for _, pd := range oldProviders {
+		if pd == nil {
+			continue
+		}
+		if _, stillActive := active[pd]; !stillActive {
+			if closer, ok := pd.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+	}
+}
+
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
-	tunnel.UpdateRules(rules, subRules, ruleProviders)
+	_, _, oldRuleProviders := tunnel.UpdateRules(rules, subRules, ruleProviders)
+	retireReplacedRuleProviders(oldRuleProviders, ruleProviders)
 }
 
 func loadProvider[T P.Provider](providers map[string]T) {
@@ -563,6 +601,79 @@ func updateIPTables(cfg *config.Config) {
 	log.Infoln("[IPTABLES] Setting iptables completed")
 }
 
+// StopSession cleanly tears down all active listeners, TUN devices, DNS/NTP
+// services, connections, and proxy/rule providers WITHOUT latching shuttingDown,
+// enabling repeatable in-process start -> stop -> start lifecycles (e.g. iOS NE).
+func StopSession() {
+	mux.Lock()
+	tunnel.OnSuspend()
+	outbound.ShutdownTailscale()
+
+	oldProxies, oldProviders := tunnel.UpdateProxies(map[string]C.Proxy{}, map[string]P.ProxyProvider{})
+	for _, pd := range oldProviders {
+		if closer, ok := pd.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	for _, p := range oldProxies {
+		if p != nil {
+			_ = p.Close()
+		}
+	}
+	_, _, oldRuleProviders := tunnel.UpdateRules(nil, nil, map[string]P.RuleProvider{})
+	for _, pd := range oldRuleProviders {
+		if closer, ok := pd.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+
+	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+		_ = c.Close()
+		return true
+	})
+
+	ntp.ReCreateNTPService("", 0, "", nil, false)
+	dns.ReCreateServer("", nil, nil)
+	listener.Cleanup()
+	tproxy.CleanupTProxyIPTables()
+	resolver.StoreFakePoolState()
+	resolver.ResetConnection()
+	resolver.SetGlobalResolvers(nil, nil, nil)
+	resolver.DefaultHostMapper = nil
+	resolver.DefaultService = nil
+	mux.Unlock()
+}
+
+// ResetForRestart clears any prior Shutdown latch and performs a clean session
+// teardown so a subsequent ApplyConfig can start a fresh session in-process.
+func ResetForRestart() {
+	mux.Lock()
+	shuttingDown = false
+	mux.Unlock()
+	StopSession()
+}
+
+// SleepSession quiesces idle DNS/resolver connections and returns free Go heap
+// pages to the OS when the device or NetworkExtension enters sleep.
+func SleepSession() {
+	iface.FlushCache()
+	resolver.ResetConnection()
+	iosmem.DefaultGovernor.Shed(iosmem.PressureNormal)
+}
+
+// WakeSession refreshes interface and resolver state on wake from sleep.
+func WakeSession() {
+	iface.FlushCache()
+	resolver.ResetConnection()
+}
+
+// FlushIdle drops idle resolver connections and returns unused heap pages
+// without tearing down active streams.
+func FlushIdle() {
+	resolver.ResetConnection()
+	iosmem.DefaultGovernor.Shed(iosmem.PressureNormal)
+}
+
 func Shutdown() {
 	mux.Lock()
 	shuttingDown = true
@@ -572,6 +683,11 @@ func Shutdown() {
 	// running servers prior to ShutdownTailscale().
 	outbound.ShutdownTailscale()
 	for _, pd := range tunnel.Providers() {
+		if closer, ok := pd.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	for _, pd := range tunnel.RuleProviders() {
 		if closer, ok := pd.(io.Closer); ok {
 			_ = closer.Close()
 		}

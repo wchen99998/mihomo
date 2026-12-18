@@ -70,11 +70,15 @@ var _ dnsClient = (*dnsOverQUIC)(nil)
 
 // newDoQ returns the DNS-over-QUIC Upstream.
 func newDoQ(addr string, resolver resolver.Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *dnsOverQUIC {
+	quicKeepAlive := QUICKeepAlivePeriod
+	if runtime.GOOS == "ios" {
+		quicKeepAlive = 0
+	}
 	doq := &dnsOverQUIC{
 		addr:   addr,
 		dialer: newDNSDialer(resolver, proxyAdapter, proxyName),
 		quicConfig: &quic.Config{
-			KeepAlivePeriod: QUICKeepAlivePeriod,
+			KeepAlivePeriod: quicKeepAlive,
 			TokenStore:      newQUICTokenStore(),
 		},
 	}

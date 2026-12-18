@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"net"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -145,16 +146,22 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
 		MaxDatagramFrameSize:           int64(option.MaxDatagramFrameSize),
 		EnableDatagrams:                true,
 	}
-	if option.KeepAliveInterval > 0 {
+	if option.KeepAliveInterval > 0 && runtime.GOOS != "ios" {
 		quicConfig.KeepAlivePeriod = time.Duration(option.KeepAliveInterval) * time.Millisecond
 	}
+	defaultStreamWin := uint64(tuic.DefaultStreamReceiveWindow)
+	defaultConnWin := uint64(tuic.DefaultConnectionReceiveWindow)
+	if runtime.GOOS == "ios" {
+		defaultStreamWin = 1 << 20
+		defaultConnWin = 4 << 20
+	}
 	if option.ReceiveWindowConn == 0 {
-		quicConfig.InitialStreamReceiveWindow = tuic.DefaultStreamReceiveWindow / 10
-		quicConfig.MaxStreamReceiveWindow = tuic.DefaultStreamReceiveWindow
+		quicConfig.InitialStreamReceiveWindow = defaultStreamWin / 10
+		quicConfig.MaxStreamReceiveWindow = defaultStreamWin
 	}
 	if option.ReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
-		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
+		quicConfig.InitialConnectionReceiveWindow = defaultConnWin / 10
+		quicConfig.MaxConnectionReceiveWindow = defaultConnWin
 	}
 
 	outbound := &ShadowQuic{

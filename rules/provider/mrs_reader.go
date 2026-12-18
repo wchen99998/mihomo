@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+
+	"github.com/metacubex/mihomo/constant/features"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -14,7 +17,11 @@ var MrsMagicBytes = [4]byte{'M', 'R', 'S', 1} // MRSv1
 
 func rulesMrsParse(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
 	if _strategy, ok := strategy.(mrsRuleStrategy); ok {
-		reader, err := zstd.NewReader(bytes.NewReader(buf))
+		zstdOpts := []zstd.DOption{zstd.WithDecoderConcurrency(1)}
+		if features.WithLowMemory || runtime.GOOS == "ios" {
+			zstdOpts = append(zstdOpts, zstd.WithDecoderLowmem(true))
+		}
+		reader, err := zstd.NewReader(bytes.NewReader(buf), zstdOpts...)
 		if err != nil {
 			return nil, err
 		}

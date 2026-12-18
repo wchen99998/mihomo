@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +69,11 @@ func newSystemClient() *systemClient {
 func init() {
 	r := NewResolver(Config{})
 	c := newSystemClient()
-	c.defaultNS = transform([]NameServer{{Addr: "114.114.114.114:53"}, {Addr: "8.8.8.8:53"}}, nil)
+	// Never silently leak DNS queries to hardcoded public resolvers on iOS
+	// when /etc/resolv.conf is absent inside the NetworkExtension sandbox.
+	if runtime.GOOS != "ios" {
+		c.defaultNS = transform([]NameServer{{Addr: "114.114.114.114:53"}, {Addr: "8.8.8.8:53"}}, nil)
+	}
 	r.main = []dnsClient{c}
 	resolver.SystemResolver = r
 }

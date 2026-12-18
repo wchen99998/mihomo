@@ -11,6 +11,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/slowdown"
+	"github.com/metacubex/mihomo/constant/features"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 
@@ -255,6 +256,10 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 	// pull contents automatically
 	if f.vehicle.Type() == P.File {
+		if features.IOSNE && f.interval == 0 {
+			// Immutable staged snapshots in iOS NE must not spawn kqueue fswatch goroutines.
+			return nil
+		}
 		f.watcher, err = fswatch.NewWatcher(fswatch.Options{
 			Path:     []string{f.vehicle.Path()},
 			Callback: f.updateCallback,

@@ -4,6 +4,9 @@ func Tags() (tags []string) {
 	if CMFA {
 		tags = append(tags, "cmfa")
 	}
+	if IOSNE {
+		tags = append(tags, "ios_ne")
+	}
 	if WithLowMemory {
 		tags = append(tags, "with_low_memory")
 	}

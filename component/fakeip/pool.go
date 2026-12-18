@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
+	"github.com/metacubex/mihomo/constant/features"
 
 	"go4.org/netipx"
 )
@@ -247,10 +248,14 @@ func New(options Options) (*Pool, error) {
 		cycle:   false,
 		ipnet:   options.IPNet,
 	}
-	if options.Persistence {
+	if options.Persistence && !features.IOSNE {
 		pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
 	} else {
-		pool.store = newMemoryStore(options.Size)
+		size := options.Size
+		if size <= 0 {
+			size = 1000
+		}
+		pool.store = newMemoryStore(size)
 	}
 
 	pool.restoreState()

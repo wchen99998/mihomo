@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -204,6 +205,24 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 	}
+	if runtime.GOOS == "ios" {
+		const (
+			iosMaxStreamWin uint64 = 1 << 20 // 1 MiB
+			iosMaxConnWin   uint64 = 4 << 20 // 4 MiB
+		)
+		if quicConfig.InitialStreamReceiveWindow == 0 || quicConfig.InitialStreamReceiveWindow > iosMaxStreamWin {
+			quicConfig.InitialStreamReceiveWindow = iosMaxStreamWin / 4
+		}
+		if quicConfig.MaxStreamReceiveWindow == 0 || quicConfig.MaxStreamReceiveWindow > iosMaxStreamWin {
+			quicConfig.MaxStreamReceiveWindow = iosMaxStreamWin
+		}
+		if quicConfig.InitialConnectionReceiveWindow == 0 || quicConfig.InitialConnectionReceiveWindow > iosMaxConnWin {
+			quicConfig.InitialConnectionReceiveWindow = iosMaxConnWin / 4
+		}
+		if quicConfig.MaxConnectionReceiveWindow == 0 || quicConfig.MaxConnectionReceiveWindow > iosMaxConnWin {
+			quicConfig.MaxConnectionReceiveWindow = iosMaxConnWin
+		}
+	}
 
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
@@ -225,6 +244,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			err := echConfig.ClientHandle(ctx, tlsCfg)
 			if err != nil {
 				return nil, nil, err
+			}
+			if runtime.GOOS == "ios" && cfg != nil {
+				// sing-quic/hysteria2 overwrites KeepAlivePeriod==0 with 10s; clone and
+				// clear it at dial time so cellular radios enter RRC_IDLE without forking sing-quic.
+				cfg = cfg.Clone()
+				cfg.KeepAlivePeriod = 0
 			}
 			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
 		}),

@@ -1,3 +1,5 @@
+//go:build !(ios && ios_ne)
+
 package cachefile
 
 import (

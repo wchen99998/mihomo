@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/gofrs/uuid/v5"
@@ -33,11 +35,12 @@ const UDPTimeout = 5 * time.Minute
 const ICMPTimeout = 10 * time.Second
 
 type ListenerConfig struct {
-	Tunnel     C.Tunnel
-	Type       C.Type
-	Additions  []inbound.Addition
-	UDPTimeout time.Duration
-	MuxOption  MuxOption
+	Tunnel                 C.Tunnel
+	Type                   C.Type
+	Additions              []inbound.Addition
+	UDPTimeout             time.Duration
+	MuxOption              MuxOption
+	DestinationAwareUDPNAT bool
 }
 
 type MuxOption struct {
@@ -251,6 +254,11 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
 		}
 		connID = fmt.Sprintf("%s:%s", connID, key)
 		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
+	} else if h.DestinationAwareUDPNAT || features.IOSNE || runtime.GOOS == "ios" {
+		// Isolate per-destination UDP routing on iOS TUN so a single source port
+		// reaching distinct rules (e.g. DIRECT vs PROXY) does not pin the first outbound.
+		connID := fmt.Sprintf("%s->%s", key, metadata.Destination.String())
+		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr)
 	}
 	if conn, ok := common.Cast[localAddr](sp.writer); ok { // tun does not have real inAddr
 		cPacket.lAddr = conn.LocalAddr()

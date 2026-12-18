@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"runtime"
 	"strings"
 	"time"
 
@@ -609,7 +610,11 @@ type Config struct {
 
 func (config Config) newCache() dnsCache {
 	if config.CacheMaxSize == 0 {
-		config.CacheMaxSize = 4096
+		if runtime.GOOS == "ios" {
+			config.CacheMaxSize = 512
+		} else {
+			config.CacheMaxSize = 4096
+		}
 	}
 	switch config.CacheAlgorithm {
 	case "arc":

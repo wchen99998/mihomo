@@ -11,7 +11,7 @@ import (
 var (
 	keepAliveIdle     = atomic.NewInt64(0)
 	keepAliveInterval = atomic.NewInt64(0)
-	disableKeepAlive  = atomic.NewBool(false)
+	disableKeepAlive  = atomic.NewBool(runtime.GOOS == "android" || runtime.GOOS == "ios")
 )
 
 func SetKeepAliveIdle(t time.Duration) {
@@ -31,7 +31,7 @@ func KeepAliveInterval() time.Duration {
 }
 
 func SetDisableKeepAlive(disable bool) {
-	if runtime.GOOS == "android" {
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		setDisableKeepAlive(true)
 	} else {
 		setDisableKeepAlive(disable)

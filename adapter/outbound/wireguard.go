@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,18 +203,29 @@ func newIPStack(option IPStackOption, localAddresses []netip.Prefix, mtu uint32)
 	case ipStackGVisor:
 		return wireguard.NewStackDevice(localAddresses, mtu)
 	case ipStackMips:
-		return mipstack.New(mipstack.Config{
-			LocalAddresses: localAddresses,
-			MTU:            mtu,
-			TCP: mipstack.TCPSocketDefaults{
-				CongestionControl: option.CongestionController,
-				// Align with sing-wireguard: enable keepalive with 15-second
-				// idle/interval timing and gVisor's default probe count.
-				KeepAlive: true,
-				KeepAliveConfig: mipstack.KeepAliveConfig{
-					Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 9,
-				},
+		tcpDefaults := mipstack.TCPSocketDefaults{
+			CongestionControl: option.CongestionController,
+			// Align with sing-wireguard: enable keepalive with 15-second
+			// idle/interval timing and gVisor's default probe count.
+			KeepAlive: true,
+			KeepAliveConfig: mipstack.KeepAliveConfig{
+				Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 9,
 			},
+		}
+		maxTCPConns := 0
+		if runtime.GOOS == "ios" {
+			tcpDefaults.KeepAlive = false
+			tcpDefaults.ReceiveBuffer = 64 * 1024
+			tcpDefaults.MaximumReceiveBuffer = 256 * 1024
+			tcpDefaults.SendBuffer = 64 * 1024
+			tcpDefaults.MaximumSendBuffer = 256 * 1024
+			maxTCPConns = 512
+		}
+		return mipstack.New(mipstack.Config{
+			LocalAddresses:    localAddresses,
+			MTU:               mtu,
+			MaxTCPConnections: maxTCPConns,
+			TCP:               tcpDefaults,
 			IP: mipstack.IPSocketDefaults{
 				// Align with sing-wireguard: fellow its IP socket semantics
 				IPHeaderIncludedOnRead:  true,

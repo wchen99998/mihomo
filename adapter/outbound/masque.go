@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -207,10 +208,14 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 		}
 	}
 
+	masqueKeepAlive := 30 * time.Second
+	if runtime.GOOS == "ios" {
+		masqueKeepAlive = 0
+	}
 	outbound.quicConfig = &quic.Config{
 		EnableDatagrams:   true,
 		InitialPacketSize: 1242,
-		KeepAlivePeriod:   30 * time.Second,
+		KeepAlivePeriod:   masqueKeepAlive,
 	}
 
 	outbound.option = option

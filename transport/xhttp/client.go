@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -159,7 +160,9 @@ func (c *PacketUpWriter) Close() error {
 func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int) http.RoundTripper {
 	if len(alpn) == 1 && alpn[0] == "h3" { // `alpn: [h3]` means using h3 mode
 		if keepAlivePeriod == 0 {
-			keepAlivePeriod = QuicgoH3KeepAlivePeriod
+			if runtime.GOOS != "ios" {
+				keepAlivePeriod = QuicgoH3KeepAlivePeriod
+			}
 		}
 		if keepAlivePeriod < 0 {
 			keepAlivePeriod = 0
@@ -198,7 +201,9 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 		}
 	}
 	if keepAlivePeriod == 0 {
-		keepAlivePeriod = ChromeH2KeepAlivePeriod
+		if runtime.GOOS != "ios" {
+			keepAlivePeriod = ChromeH2KeepAlivePeriod
+		}
 	}
 	if keepAlivePeriod < 0 {
 		keepAlivePeriod = 0
