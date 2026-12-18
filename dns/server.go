@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"net"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -13,16 +14,19 @@ import (
 )
 
 var (
-	address string
-	server  = &Server{}
+	serverMux sync.Mutex
+	address   string
+	server    = &Server{}
 
 	dnsDefaultTTL uint32 = 600
 )
 
 type Server struct {
+	serviceMu sync.RWMutex
 	service   resolver.Service
 	tcpServer *D.Server
 	udpServer *D.Server
+	wg        sync.WaitGroup
 }
 
 type serverHandler struct {
@@ -32,7 +36,14 @@ type serverHandler struct {
 
 // ServeDNS implement D.Handler ServeDNS
 func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	svc := s.getService()
+	if svc == nil {
+		m := new(D.Msg)
+		m.SetRcode(r, D.RcodeServerFailure)
+		_ = w.WriteMsg(m)
+		return
+	}
+	msg, err := svc.ServeMsg(context.Background(), r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
@@ -58,26 +69,44 @@ func (s *Server) TCPHandler() D.Handler {
 }
 
 func (s *Server) SetService(service resolver.Service) {
+	s.serviceMu.Lock()
 	s.service = service
+	s.serviceMu.Unlock()
+}
+
+func (s *Server) getService() resolver.Service {
+	s.serviceMu.RLock()
+	svc := s.service
+	s.serviceMu.RUnlock()
+	return svc
+}
+
+func (s *Server) shutdown() {
+	if s == nil {
+		return
+	}
+	if s.tcpServer != nil {
+		_ = s.tcpServer.Shutdown()
+		s.tcpServer = nil
+	}
+	if s.udpServer != nil {
+		_ = s.udpServer.Shutdown()
+		s.udpServer = nil
+	}
+	s.wg.Wait()
+	s.SetService(nil)
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
-	if addr == address && service != nil {
+	serverMux.Lock()
+	defer serverMux.Unlock()
+
+	if addr == address && service != nil && addr != "" {
 		server.SetService(service)
 		return
 	}
 
-	if server.tcpServer != nil {
-		_ = server.tcpServer.Shutdown()
-		server.tcpServer = nil
-	}
-
-	if server.udpServer != nil {
-		_ = server.udpServer.Shutdown()
-		server.udpServer = nil
-	}
-
-	server.service = nil
+	server.shutdown()
 	address = ""
 
 	if addr == "" || lc == nil || service == nil {
@@ -96,35 +125,61 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 		return
 	}
 
-	address = addr
-	server = &Server{service: service}
+	s := &Server{service: service}
 
-	go func() {
-		p, err := lc.ListenPacket(context.Background(), "udp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-			return
+	if p, listenErr := lc.ListenPacket(context.Background(), "udp", addr); listenErr != nil {
+		log.Errorln("Start DNS server(UDP) error: %s", listenErr.Error())
+	} else {
+		if optErr := sockopt.UDPReuseaddr(p); optErr != nil {
+			log.Warnln("Failed to Reuse UDP Address: %s", optErr)
 		}
-
-		if err := sockopt.UDPReuseaddr(p); err != nil {
-			log.Warnln("Failed to Reuse UDP Address: %s", err)
-		}
-
 		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
-		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
-		_ = server.udpServer.ActivateAndServe()
-	}()
-
-	go func() {
-		l, err := lc.Listen(context.Background(), "tcp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-			return
+		started := make(chan struct{})
+		done := make(chan struct{})
+		udpSrv := &D.Server{
+			Addr:              addr,
+			PacketConn:        p,
+			Handler:           s.UDPHandler(),
+			NotifyStartedFunc: func() { close(started) },
 		}
+		s.udpServer = udpSrv
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer close(done)
+			_ = udpSrv.ActivateAndServe()
+		}()
+		select {
+		case <-started:
+		case <-done:
+		}
+	}
 
+	if l, listenErr := lc.Listen(context.Background(), "tcp", addr); listenErr != nil {
+		log.Errorln("Start DNS server(TCP) error: %s", listenErr.Error())
+	} else {
 		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
-		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
-		_ = server.tcpServer.ActivateAndServe()
-	}()
+		started := make(chan struct{})
+		done := make(chan struct{})
+		tcpSrv := &D.Server{
+			Addr:              addr,
+			Listener:          l,
+			Handler:           s.TCPHandler(),
+			NotifyStartedFunc: func() { close(started) },
+		}
+		s.tcpServer = tcpSrv
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer close(done)
+			_ = tcpSrv.ActivateAndServe()
+		}()
+		select {
+		case <-started:
+		case <-done:
+		}
+	}
 
+	address = addr
+	server = s
 }
