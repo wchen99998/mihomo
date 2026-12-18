@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -234,17 +233,19 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	}
 
 	preferIPVersion := opt.prefer
-	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
-	defer fallbackTicker.Stop()
+	var fallbackTimer *time.Timer
+	var fallbackC <-chan time.Time
+	if preferIPVersion == 4 || preferIPVersion == 6 {
+		fallbackTimer = time.NewTimer(dualStackFallbackTimeout)
+		defer fallbackTimer.Stop()
+		fallbackC = fallbackTimer.C
+	}
 
 	results := make(chan dialResult)
 	returned := make(chan struct{})
 	defer close(returned)
 
-	var wg sync.WaitGroup
-
 	racer := func(ips []netip.Addr, isPrimary bool) {
-		defer wg.Done()
 		result := dialResult{isPrimary: isPrimary}
 		defer func() {
 			select {
@@ -258,37 +259,26 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 		result.Conn, result.error = dialFn(ctx, network, ips, port, opt)
 	}
 
-	if len(ipv4s) != 0 {
-		wg.Add(1)
-		go racer(ipv4s, preferIPVersion != 6)
-	}
-
-	if len(ipv6s) != 0 {
-		wg.Add(1)
-		go racer(ipv6s, preferIPVersion != 4)
-	}
-
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
+	go racer(ipv4s, preferIPVersion != 6)
+	go racer(ipv6s, preferIPVersion != 4)
 
 	var fallback dialResult
+	var fallbackExpired bool
 	var errs []error
+	remaining := 2
 
-loop:
-	for {
+	for remaining > 0 {
 		select {
-		case <-fallbackTicker.C:
+		case <-fallbackC:
+			fallbackExpired = true
+			fallbackC = nil
 			if fallback.error == nil && fallback.Conn != nil {
 				return fallback.Conn, nil
 			}
-		case res, ok := <-results:
-			if !ok {
-				break loop
-			}
+		case res := <-results:
+			remaining--
 			if res.error == nil {
-				if res.isPrimary {
+				if res.isPrimary || fallbackExpired {
 					if fallback.error == nil && fallback.Conn != nil {
 						go func() { // close fallback connection in new goroutine to avoid blocking
 							_ = fallback.Conn.Close()

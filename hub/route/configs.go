@@ -6,6 +6,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/updater"
@@ -369,6 +370,9 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 
 	if general.InterfaceName != nil {
 		dialer.DefaultInterface.Store(*general.InterfaceName)
+		iface.FlushCache()
+		resolver.ResetConnection()
+		iface.NotifyNetworkChange(*general.InterfaceName, "interface-name-patched")
 	}
 
 	ports := listener.GetPorts()

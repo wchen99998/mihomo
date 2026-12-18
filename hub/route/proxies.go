@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
@@ -96,6 +97,7 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cachefile.Cache().SetSelected(proxy.Name(), req.Name)
+	outbound.NotifyTailscaleProxySwitch(proxy.Name())
 	if SwitchProxiesCallback != nil {
 		// refresh tray menu
 		go SwitchProxiesCallback(proxy.Name(), req.Name)
@@ -152,6 +154,7 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 	if selectAble, ok := proxy.Adapter().(outboundgroup.SelectAble); ok && proxy.Type() != C.Selector {
 		selectAble.ForceSet("")
 		cachefile.Cache().SetSelected(proxy.Name(), "")
+		outbound.NotifyTailscaleProxySwitch(proxy.Name())
 		render.NoContent(w, r)
 		return
 	}

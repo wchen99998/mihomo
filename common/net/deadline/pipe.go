@@ -30,10 +30,24 @@ func (d *PipeDeadline) Set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.timer != nil && !d.timer.Stop() {
+	if d.timer != nil {
+		if d.timer.Stop() {
+			// Timer was stopped before firing, so d.cancel is still open and owned by d.timer.
+			if t.IsZero() {
+				d.timer = nil
+				return
+			}
+			if dur := time.Until(t); dur > 0 {
+				d.timer.Reset(dur)
+				return
+			}
+			d.timer = nil
+			close(d.cancel)
+			return
+		}
 		<-d.cancel // Wait for the timer callback to finish and close cancel
+		d.timer = nil
 	}
-	d.timer = nil
 
 	// Time is zero, then there is no deadline.
 	closed := isClosedChan(d.cancel)
@@ -49,8 +63,9 @@ func (d *PipeDeadline) Set(t time.Time) {
 		if closed {
 			d.cancel = make(chan struct{})
 		}
+		ch := d.cancel
 		d.timer = time.AfterFunc(dur, func() {
-			close(d.cancel)
+			close(ch)
 		})
 		return
 	}

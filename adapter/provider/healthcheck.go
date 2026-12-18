@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"sync"
+	stdAtomic "sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -37,32 +39,153 @@ type HealthCheck struct {
 	lazy           bool
 	expectedStatus utils.IntRanges[uint16]
 	lastTouch      atomic.TypedValue[time.Time]
+	touchGen       stdAtomic.Uint64
+	wakeCh         chan struct{}
 	singleDo       *singledo.Single[struct{}]
 	timeout        time.Duration
 }
 
 func (hc *HealthCheck) process() {
-	ticker := time.NewTicker(hc.interval)
-	go hc.check()
-	for {
-		select {
-		case <-ticker.C:
-			lastTouch := hc.lastTouch.Load()
-			since := time.Since(lastTouch)
-			if !hc.lazy || since < hc.interval {
+	if !hc.lazy {
+		ticker := time.NewTicker(hc.interval)
+		defer ticker.Stop()
+		go hc.check()
+		for {
+			select {
+			case <-ticker.C:
 				hc.check()
-			} else {
-				log.Debugln("Skip once health check because we are lazy")
+			case <-hc.ctx.Done():
+				return
 			}
+		}
+	}
+
+	// Lazy mode: remain completely dormant (zero armed timers) while untouched.
+	// Track demand with an atomic touch generation counter so touches arriving
+	// during startup, during a slow check, at exact same timestamp, or within
+	// singleDo's dedup window never lose their follow-up wakeup, while active
+	// deadlines are never postponed by repeated touches.
+	var (
+		timer     *time.Timer
+		timerC    <-chan time.Time
+		servedGen uint64
+		lastCheck time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	defer stopTimer()
+
+	armTimer := func(d time.Duration) {
+		if timerC != nil {
+			return
+		}
+		if d < 0 {
+			d = 0
+		}
+		timer = time.NewTimer(d)
+		timerC = timer.C
+	}
+
+	executeCheck := func() checkOutcome {
+		gen := hc.touchGen.Load()
+		checkStart := time.Now()
+		outcome := hc.runCheckOnce()
+		if outcome == checkExecuted {
+			servedGen = gen
+			lastCheck = checkStart
+		}
+		return outcome
+	}
+
+	// Coordinate initial startup check with the loop so touches arriving during
+	// the initial check are guaranteed to be observed via touchGen > servedGen.
+	// Do NOT arm a retry timer on startup if there is no unserved touch demand
+	// (preserves zero-timer dormancy when untouched).
+	_ = executeCheck()
+
+	due := false
+	for {
+		if hc.ctx.Err() != nil {
+			return
+		}
+
+		if hc.touchGen.Load() > servedGen {
+			if timerC == nil {
+				wait := hc.interval - time.Since(lastCheck)
+				if due || lastCheck.IsZero() || wait <= 0 {
+					due = false
+					switch executeCheck() {
+					case checkExecuted:
+						continue
+					case checkSuppressed:
+						// singleDo suppressed execution within its dedup window;
+						// retry once the dedup window elapses without dropping demand.
+						armTimer(min(hc.interval, time.Second))
+					case checkEmpty:
+						// No proxies currently populated: keep unserved demand and
+						// park without spinning until setProxies() signals wakeCh.
+					}
+				} else {
+					armTimer(wait)
+				}
+			}
+		} else {
+			due = false
+		}
+
+		select {
+		case <-hc.wakeCh:
+			// Demand check and timer arming (without postponing active timerC)
+			// are handled at the top of the loop.
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			due = true
 		case <-hc.ctx.Done():
-			ticker.Stop()
 			return
 		}
 	}
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
 	hc.proxies = proxies
+	hc.mu.Unlock()
+	if len(proxies) > 0 && hc.wakeCh != nil {
+		select {
+		case hc.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (hc *HealthCheck) snapshotProxiesAndExtra() ([]C.Proxy, map[string]*extraOption) {
+	hc.mu.Lock()
+	proxies := hc.proxies
+	var extraCopy map[string]*extraOption
+	if len(hc.extra) > 0 {
+		extraCopy = make(map[string]*extraOption, len(hc.extra))
+		for k, v := range hc.extra {
+			if v == nil {
+				continue
+			}
+			opt := *v
+			opt.filters = maps.Clone(v.filters)
+			extraCopy[k] = &opt
+		}
+	}
+	hc.mu.Unlock()
+	return proxies, extraCopy
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -118,14 +241,38 @@ func (hc *HealthCheck) auto() bool {
 
 func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
+	hc.touchGen.Add(1)
+	if hc.wakeCh != nil {
+		select {
+		case hc.wakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
+type checkOutcome uint8
+
+const (
+	checkEmpty checkOutcome = iota
+	checkExecuted
+	checkSuppressed
+)
+
 func (hc *HealthCheck) check() {
-	if len(hc.proxies) == 0 {
-		return
+	_ = hc.runCheckOnce()
+}
+
+// runCheckOnce executes a health check through singleDo and reports whether
+// it executed, was suppressed by singleDo's deduplication window, or had no proxies.
+func (hc *HealthCheck) runCheckOnce() checkOutcome {
+	proxies, extraCopy := hc.snapshotProxiesAndExtra()
+	if len(proxies) == 0 {
+		return checkEmpty
 	}
 
+	executed := false
 	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+		executed = true
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := new(errgroup.Group)
@@ -133,21 +280,25 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
+		hc.execute(b, proxies, hc.url, id, option)
 
 		// execute extra health check
-		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
+		if len(extraCopy) != 0 {
+			for url, option := range extraCopy {
+				hc.execute(b, proxies, url, id, option)
 			}
 		}
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
 		return struct{}{}, nil
 	})
+	if executed {
+		return checkExecuted
+	}
+	return checkSuppressed
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -168,7 +319,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		}
 	}
 
-	for _, proxy := range hc.proxies {
+	for _, proxy := range proxies {
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
@@ -212,6 +363,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 		interval:       time.Duration(interval) * time.Second,
 		lazy:           lazy,
 		expectedStatus: expectedStatus,
+		wakeCh:         make(chan struct{}, 1),
 		singleDo:       singledo.NewSingle[struct{}](time.Second),
 	}
 }

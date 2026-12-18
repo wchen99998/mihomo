@@ -7,27 +7,27 @@ import (
 
 type stubByteReader struct {
 	io.Reader
+	buf [1]byte
 }
 
-func (r stubByteReader) ReadByte() (byte, error) {
-	var b [1]byte
+func (r *stubByteReader) ReadByte() (byte, error) {
 	var n int
 	var err error
 	for n == 0 && err == nil {
-		n, err = r.Read(b[:])
+		n, err = r.Read(r.buf[:])
 	}
 
 	if n == 1 && err == io.EOF {
 		err = nil
 	}
-	return b[0], err
+	return r.buf[0], err
 }
 
 func ToByteReader(reader io.Reader) io.ByteReader {
 	if byteReader, ok := reader.(io.ByteReader); ok {
 		return byteReader
 	}
-	return &stubByteReader{reader}
+	return &stubByteReader{Reader: reader}
 }
 
 func ReadUVariant(reader io.Reader) (uint64, error) {

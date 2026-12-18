@@ -27,19 +27,20 @@ type ProxyAdapter interface {
 }
 
 type Base struct {
-	name   string
-	addr   string
-	tp     C.AdapterType
-	pdName string
-	udp    bool
-	xudp   bool
-	tfo    bool
-	mpTcp  bool
-	iface  string
-	rmark  int
-	prefer C.DNSPrefer
-	dialer C.Dialer
-	id     uuid.UUID
+	name     string
+	addr     string
+	tp       C.AdapterType
+	pdName   string
+	udp      bool
+	xudp     bool
+	tfo      bool
+	mpTcp    bool
+	iface    string
+	rmark    int
+	prefer   C.DNSPrefer
+	dialOpts []dialer.Option
+	dialer   C.Dialer
+	id       uuid.UUID
 }
 
 type BaseOption struct {
@@ -57,7 +58,7 @@ type BaseOption struct {
 }
 
 func NewBase(opt BaseOption) *Base {
-	return &Base{
+	b := &Base{
 		name:   opt.Name,
 		addr:   opt.Addr,
 		tp:     opt.Type,
@@ -71,6 +72,8 @@ func NewBase(opt BaseOption) *Base {
 		prefer: opt.Prefer,
 		id:     utils.NewUUIDV4(),
 	}
+	b.dialOpts = b.buildDialOptions()
+	return b
 }
 
 // Name implements C.ProxyAdapter
@@ -142,8 +145,16 @@ func (b *Base) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	return nil
 }
 
-// DialOptions return []dialer.Option from struct
-func (b *Base) DialOptions() (opts []dialer.Option) {
+// DialOptions return []dialer.Option from struct.
+// Returned slice has cap == len so callers appending dynamic options never mutate shared storage.
+func (b *Base) DialOptions() []dialer.Option {
+	if b.dialOpts != nil {
+		return b.dialOpts
+	}
+	return b.buildDialOptions()
+}
+
+func (b *Base) buildDialOptions() (opts []dialer.Option) {
 	if b.iface != "" {
 		opts = append(opts, dialer.WithInterface(b.iface))
 	}
@@ -172,7 +183,10 @@ func (b *Base) DialOptions() (opts []dialer.Option) {
 		opts = append(opts, dialer.WithMPTCP(true))
 	}
 
-	return opts
+	if len(opts) == 0 {
+		return nil
+	}
+	return opts[:len(opts):len(opts)]
 }
 
 func (b *Base) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
@@ -204,6 +218,7 @@ type BasicOption struct {
 	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
 	TunnelForAPI C.Tunnel `proxy:"-"`
 	ProviderName string   `proxy:"-"`
+	FromProvider bool     `proxy:"-"`
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
@@ -281,13 +296,25 @@ type ipstackConn interface {
 	ReadWithBuffer(getBuffer func(sizeHint int) []byte) (int, error)
 }
 
-func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
-	switch c.(type) {
-	case syscall.Conn: // exclusion system conn like *net.TCPConn
-		break
-	case ipstackConn: // exclusion *mipstack.TCPConn
-		break
+type readDeadlineChecker interface {
+	NeedAdditionalReadDeadline() bool
+}
+
+func hasNativeReadDeadline(c any) bool {
+	switch conn := c.(type) {
+	case syscall.Conn: // exclusion system conn like *net.TCPConn / *net.UDPConn
+		return true
+	case ipstackConn: // exclusion *mipstack.TCPConn / *mipstack.UDPConn
+		return true
+	case readDeadlineChecker:
+		return !conn.NeedAdditionalReadDeadline()
 	default:
+		return false
+	}
+}
+
+func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
+	if !hasNativeReadDeadline(c) {
 		c = N.NewDeadlineConn(c) // most conn from outbound can't handle readDeadline correctly
 	}
 	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr()}
@@ -297,20 +324,19 @@ func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
 
 type packetConn struct {
 	N.EnhancePacketConn
-	chain       C.Chain
-	pdChain     C.Chain
-	adapterName string
-	connID      string
-	adapterAddr string
-	resolveUDP  func(ctx context.Context, metadata *C.Metadata) error
+	chain      C.Chain
+	pdChain    C.Chain
+	adapter    ProxyAdapter
+	connIDOnce sync.Once
+	connID     string
 }
 
 func (c *packetConn) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
-	return c.resolveUDP(ctx, metadata)
+	return c.adapter.ResolveUDP(ctx, metadata)
 }
 
 func (c *packetConn) RemoteDestination() string {
-	host, _, _ := net.SplitHostPort(c.adapterAddr)
+	host, _, _ := net.SplitHostPort(c.adapter.Addr())
 	return host
 }
 
@@ -331,8 +357,11 @@ func (c *packetConn) AppendToChains(a C.ProxyAdapter) {
 }
 
 func (c *packetConn) LocalAddr() net.Addr {
+	c.connIDOnce.Do(func() {
+		c.connID = utils.NewUUIDV4().String()
+	})
 	lAddr := c.EnhancePacketConn.LocalAddr()
-	return N.NewCustomAddr(c.adapterName, c.connID, lAddr) // make quic-go's connMultiplexer happy
+	return N.NewCustomAddr(c.adapter.Name(), c.connID, lAddr) // make quic-go's connMultiplexer happy
 }
 
 func (c *packetConn) Upstream() any {
@@ -352,16 +381,18 @@ func (c *packetConn) AddRef(ref any) {
 }
 
 func NewPacketConn(pc net.PacketConn, a ProxyAdapter) C.PacketConn {
+	return newPacketConn(pc, a, hasNativeReadDeadline(pc))
+}
+
+func newPacketConn(pc net.PacketConn, a ProxyAdapter, nativeReadDeadline bool) C.PacketConn {
 	epc := N.NewEnhancePacketConn(pc)
-	switch pc.(type) {
-	case syscall.Conn: // exclusion system conn like *net.UDPConn
-		break
-	case ipstackConn: // exclusion *mipstack.UDPConn
-		break
-	default:
+	if !nativeReadDeadline {
 		epc = N.NewDeadlineEnhancePacketConn(epc) // most conn from outbound can't handle readDeadline correctly
 	}
-	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), a.ResolveUDP}
+	cpc := &packetConn{
+		EnhancePacketConn: epc,
+		adapter:           a,
+	}
 	cpc.AppendToChains(a)
 	return cpc
 }
@@ -396,6 +427,10 @@ func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadat
 		pc.AddRef(p)
 	}
 	return pc, nil
+}
+
+func (p *autoCloseProxyAdapter) Upstream() any {
+	return p.ProxyAdapter
 }
 
 func (p *autoCloseProxyAdapter) Close() error {

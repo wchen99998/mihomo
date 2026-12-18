@@ -81,8 +81,36 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	ivAndRealysLength := 16 + i.RelaysLength
 	pfsKeyExchangeLength := 18 + 1184 + 32 + 16
-	paddingLength, paddingLens, paddingGaps := CreatPadding(i.PaddingLens, i.PaddingGaps)
-	clientHello := make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+
+	// Check 0-RTT ticket availability BEFORE allocating 1-RTT buffers & randomized padding,
+	// and snapshot immutable ticket slices so RLock is never held across crypto operations.
+	var (
+		use0RTT    bool
+		cachedPfs  []byte
+		cachedTick []byte
+	)
+	if i.Seconds > 0 {
+		i.RWLock.RLock()
+		if time.Now().Before(i.Expire) {
+			use0RTT = true
+			cachedPfs = i.PfsKey
+			cachedTick = i.Ticket
+		}
+		i.RWLock.RUnlock()
+	}
+
+	var (
+		clientHello   []byte
+		paddingLength int
+		paddingLens   []int
+		paddingGaps   []time.Duration
+	)
+	if use0RTT {
+		clientHello = make([]byte, ivAndRealysLength+18+32)
+	} else {
+		paddingLength, paddingLens, paddingGaps = CreatPadding(i.PaddingLens, i.PaddingGaps)
+		clientHello = make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+	}
 
 	iv := clientHello[:16]
 	rand.Read(iv)
@@ -121,22 +149,19 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	}
 	nfsAEAD := NewAEAD(iv, nfsKey, c.UseAES)
 
-	if i.Seconds > 0 {
-		i.RWLock.RLock()
-		if time.Now().Before(i.Expire) {
-			c.Client = i
-			c.UnitedKey = append(i.PfsKey, nfsKey...) // different unitedKey for each connection
-			nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, EncodeLength(32), nil)
-			nfsAEAD.Seal(clientHello[:ivAndRealysLength+18], nil, i.Ticket, nil)
-			i.RWLock.RUnlock()
-			c.PreWrite = clientHello[:ivAndRealysLength+18+32]
-			c.AEAD = NewAEAD(clientHello[ivAndRealysLength+18:ivAndRealysLength+18+32], c.UnitedKey, c.UseAES)
-			if i.XorMode == 2 {
-				c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), nil, len(c.PreWrite), 16)
-			}
-			return c, nil
+	if use0RTT {
+		c.Client = i
+		c.UnitedKey = make([]byte, len(cachedPfs)+len(nfsKey))
+		copy(c.UnitedKey, cachedPfs)
+		copy(c.UnitedKey[len(cachedPfs):], nfsKey) // different unitedKey for each connection
+		nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, EncodeLength(32), nil)
+		nfsAEAD.Seal(clientHello[:ivAndRealysLength+18], nil, cachedTick, nil)
+		c.PreWrite = clientHello[:ivAndRealysLength+18+32]
+		c.AEAD = NewAEAD(clientHello[ivAndRealysLength+18:ivAndRealysLength+18+32], c.UnitedKey, c.UseAES)
+		if i.XorMode == 2 {
+			c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), nil, len(c.PreWrite), 16)
 		}
-		i.RWLock.RUnlock()
+		return c, nil
 	}
 
 	pfsKeyExchange := clientHello[ivAndRealysLength : ivAndRealysLength+pfsKeyExchangeLength]
@@ -167,7 +192,9 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	if _, err := io.ReadFull(conn, encryptedPfsPublicKey); err != nil {
 		return nil, err
 	}
-	nfsAEAD.Open(encryptedPfsPublicKey[:0], MaxNonce, encryptedPfsPublicKey, nil)
+	if _, err := nfsAEAD.Open(encryptedPfsPublicKey[:0], MaxNonce, encryptedPfsPublicKey, nil); err != nil {
+		return nil, err
+	}
 	mlkem768Key, err := mlkem768DKey.Decapsulate(encryptedPfsPublicKey[:1088])
 	if err != nil {
 		return nil, err

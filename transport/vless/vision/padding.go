@@ -40,25 +40,51 @@ func ApplyPadding(buffer *buf.Buffer, command byte, userUUID *[]byte, paddingTLS
 		*userUUID = nil
 	}
 
-	buffer.Extend(int(paddingLen))
-	log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
+	if paddingLen > 0 {
+		clear(buffer.Extend(int(paddingLen)))
+	}
+	if log.IsDebugEnabled() {
+		log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
+	}
 }
 
 const xrayBufSize = 8192
+
+// lastIndexTLSAppData finds the last occurrence of tlsApplicationDataStart ({0x17, 0x03, 0x03})
+// using SIMD-accelerated bytes.LastIndexByte instead of scalar Rabin-Karp bytes.LastIndex.
+func lastIndexTLSAppData(b []byte) int {
+	if len(b) < 3 {
+		return -1
+	}
+	end := len(b) - 2
+	for end > 0 {
+		i := bytes.LastIndexByte(b[:end], 0x17)
+		if i < 0 {
+			return -1
+		}
+		if b[i+1] == 0x03 && b[i+2] == 0x03 {
+			return i
+		}
+		end = i
+	}
+	return -1
+}
 
 func (vc *Conn) ReshapeBuffer(buffer *buf.Buffer) []*buf.Buffer {
 	const bufferLimit = xrayBufSize - PaddingHeaderLen
 	if buffer.Len() < bufferLimit {
 		return []*buf.Buffer{buffer}
 	}
-	options := N.NewReadWaitOptions(nil, vc)
-	var buffers []*buf.Buffer
+	frontHeadroom := N.CalculateFrontHeadroom(vc)
+	rearHeadroom := N.CalculateRearHeadroom(vc)
+	buffers := make([]*buf.Buffer, 0, buffer.Len()/(xrayBufSize/2)+1)
 	for buffer.Len() >= bufferLimit {
-		cutAt := bytes.LastIndex(buffer.Bytes(), tlsApplicationDataStart)
+		cutAt := lastIndexTLSAppData(buffer.Bytes())
 		if cutAt < 21 || cutAt > bufferLimit {
 			cutAt = xrayBufSize / 2
 		}
-		buffer2 := options.NewBuffer() // ensure the new buffer can send used in vc.WriteBuffer
+		buffer2 := buf.NewSize(frontHeadroom + cutAt + rearHeadroom)
+		buffer2.Resize(frontHeadroom, 0)
 		buf.Must(buf.Error(buffer2.ReadFullFrom(buffer, cutAt)))
 		buffers = append(buffers, buffer2)
 	}

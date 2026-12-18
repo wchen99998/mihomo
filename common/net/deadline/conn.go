@@ -19,7 +19,7 @@ type connReadResult struct {
 
 type Conn struct {
 	network.ExtendedConn
-	deadline     atomic.TypedValue[time.Time]
+	hasDeadline  atomic.Bool
 	pipeDeadline PipeDeadline
 	disablePipe  atomic.Bool
 	inRead       atomic.Bool
@@ -64,7 +64,7 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 
 	if c.disablePipe.Load() {
 		return c.ExtendedConn.Read(p)
-	} else if c.deadline.Load().IsZero() {
+	} else if !c.hasDeadline.Load() {
 		c.inRead.Store(true)
 		defer c.inRead.Store(false)
 		return c.ExtendedConn.Read(p)
@@ -110,7 +110,7 @@ func (c *Conn) ReadBuffer(buffer *buf.Buffer) (err error) {
 
 	if c.disablePipe.Load() {
 		return c.ExtendedConn.ReadBuffer(buffer)
-	} else if c.deadline.Load().IsZero() {
+	} else if !c.hasDeadline.Load() {
 		c.inRead.Store(true)
 		defer c.inRead.Store(false)
 		return c.ExtendedConn.ReadBuffer(buffer)
@@ -129,7 +129,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 		c.disablePipe.Store(true)
 		return c.ExtendedConn.SetReadDeadline(t)
 	}
-	c.deadline.Store(t)
+	c.hasDeadline.Store(!t.IsZero())
 	c.pipeDeadline.Set(t)
 	return nil
 }
@@ -146,7 +146,7 @@ func (c *Conn) ReaderReplaceable() bool {
 	default:
 		return false // pipe reading
 	}
-	return c.disablePipe.Load() || c.deadline.Load().IsZero()
+	return c.disablePipe.Load() || !c.hasDeadline.Load()
 }
 
 func (c *Conn) WriterReplaceable() bool {

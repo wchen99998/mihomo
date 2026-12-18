@@ -14,6 +14,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -182,7 +183,9 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			}
 			wrapped, err := wrapTLS(ctx, raw, false)
 			if err != nil {
-				_ = raw.Close()
+				if !errors.Is(err, tlsC.ErrRealityAuthFailed) {
+					_ = raw.Close()
+				}
 				return nil, err
 			}
 			return wrapped, nil
@@ -215,7 +218,9 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			}
 			wrapped, err := wrapTLS(ctx, raw, true)
 			if err != nil {
-				_ = raw.Close()
+				if !errors.Is(err, tlsC.ErrRealityAuthFailed) {
+					_ = raw.Close()
+				}
 				return nil, err
 			}
 			return wrapped, nil
@@ -594,6 +599,12 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	}
 
 	writerCtx, writerCancel := context.WithCancel(c.ctx)
+	committed := false
+	defer func() {
+		if !committed {
+			writerCancel()
+		}
+	}()
 	writer := &PacketUpWriter{
 		ctx:                  writerCtx,
 		cancel:               writerCancel,
@@ -676,6 +687,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()
 	}
+	committed = true
 
 	return conn, nil
 }

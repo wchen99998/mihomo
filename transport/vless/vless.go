@@ -6,6 +6,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 
 	"github.com/gofrs/uuid/v5"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -42,8 +43,9 @@ type DstAddr struct {
 
 // Client is vless connection generator
 type Client struct {
-	uuid   uuid.UUID
-	Addons *Addons
+	uuid        uuid.UUID
+	Addons      *Addons
+	addonsBytes []byte
 }
 
 // StreamConn return a Conn with net.Conn and DstAddr
@@ -59,8 +61,18 @@ func (c *Client) PacketConn(conn net.Conn, rAddr net.Addr) net.PacketConn {
 func NewClient(uuidStr string, addons *Addons) (*Client, error) {
 	uid := utils.UUIDMap(uuidStr)
 
+	var addonsBytes []byte
+	if addons != nil {
+		var err error
+		addonsBytes, err = proto.Marshal(addons)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &Client{
-		uuid:   uid,
-		Addons: addons,
+		uuid:        uid,
+		Addons:      addons,
+		addonsBytes: addonsBytes,
 	}, nil
 }

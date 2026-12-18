@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -158,20 +159,18 @@ type quicPacketSender struct {
 
 	done chan struct{}
 
-	closed bool
+	closed   bool
+	isClosed atomic.Bool
 }
 
 // Send will send PacketAdapter nonblocking
 // the implement must call UDPPacket.Drop() inside Send
 func (q *quicPacketSender) Send(current constant.PacketAdapter) {
-	defer q.PacketSender.Send(current)
-
-	q.lock.RLock()
-	if q.closed {
-		q.lock.RUnlock()
+	if q.isClosed.Load() {
+		q.PacketSender.Send(current)
 		return
 	}
-	q.lock.RUnlock()
+	defer q.PacketSender.Send(current)
 
 	err := q.readQUICData(current.Data())
 	if err != nil {
@@ -184,14 +183,22 @@ func (q *quicPacketSender) Send(current constant.PacketAdapter) {
 func (q *quicPacketSender) DoSniff(metadata *constant.Metadata) error {
 	select {
 	case <-q.done:
-		q.lock.RLock()
-		if r := q.result; r != "" {
-			q.replaceDomain(metadata, r)
+	default:
+		timer := time.NewTimer(quicWaitConn)
+		select {
+		case <-q.done:
+			timer.Stop()
+		case <-timer.C:
+			q.close()
+			return q.PacketSender.DoSniff(metadata)
 		}
-		q.lock.RUnlock()
-	case <-time.After(quicWaitConn):
-		q.close()
 	}
+
+	q.lock.RLock()
+	if r := q.result; r != "" {
+		q.replaceDomain(metadata, r)
+	}
+	q.lock.RUnlock()
 
 	return q.PacketSender.DoSniff(metadata)
 }
@@ -206,12 +213,14 @@ func (q *quicPacketSender) close() {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	if !q.closed {
-		close(q.done)
 		q.closed = true
+		q.isClosed.Store(true)
+		close(q.done)
 		if q.buffer != nil {
 			_ = pool.Put(q.buffer)
 			q.buffer = nil
 		}
+		q.initialKeys = nil
 		q.receivedCryptoData = bitmap{}
 		q.contiguousCryptoEnd = 0
 	}
@@ -284,8 +293,8 @@ func (q *quicPacketSender) readQUICPacket(b []byte, coalesced bool) (int, error)
 		return 0, errNotQUIC
 	}
 
-	destConnID := make([]byte, int(connIDLen))
-	if _, err := io.ReadFull(buffer, destConnID); err != nil {
+	destConnID, err := buffer.ReadBytes(int(connIDLen))
+	if err != nil {
 		return 0, errNotQUIC
 	}
 
@@ -355,6 +364,9 @@ func (q *quicPacketSender) readQUICPacket(b []byte, coalesced bool) (int, error)
 func (q *quicPacketSender) decryptQUICInitialPacket(b []byte, hdrLen, packetEnd int, destConnID []byte, s *quicStructure, cache *buf.Buffer) ([]byte, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
+	if q.closed {
+		return nil, errNotQUIC
+	}
 
 	if len(q.initialKeys) == 0 {
 		q.initialKeys = append(q.initialKeys, newQUICInitialKey(destConnID, s))
@@ -496,13 +508,10 @@ func decodeQUICPacketNumber(length int, largest, truncated int64) int64 {
 func (q *quicPacketSender) readQUICFrames(data []byte) error {
 	buffer := buf.As(data)
 	for !buffer.IsEmpty() {
-		q.lock.RLock()
-		if q.closed {
-			q.lock.RUnlock()
+		if q.isClosed.Load() {
 			// close() was called, just return
 			return nil
 		}
-		q.lock.RUnlock()
 
 		frameType := framePadding
 		for frameType == framePadding && !buffer.IsEmpty() {

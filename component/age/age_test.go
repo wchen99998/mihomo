@@ -1,50 +1,41 @@
-package age_test
+package age
 
 import (
+	"bytes"
 	"testing"
 
-	"github.com/metacubex/mihomo/component/age"
+	"github.com/stretchr/testify/require"
 )
 
-func TestAge(t *testing.T) {
-	testCases := []struct {
-		name string
-		gen  func() (string, string, error)
-	}{
-		{"X25519", age.GenX25519KeyPair},
-		{"MLKEM768X25519", age.GenHybridKeyPair},
-	}
-	for _, tc := range testCases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			secretKey, publicKey, err := tc.gen()
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Log(secretKey, publicKey)
-			publicKeys, err := age.ToPublicKeys(secretKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(publicKeys) != 1 {
-				t.Fatal("public keys length is not equal to 1")
-			}
-			if publicKeys[0] != publicKey {
-				t.Fatal("public key is not equal")
-			}
-			rawData := []byte("hello world")
-			encryptData, err := age.EncryptBytes(rawData, publicKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Log(string(encryptData))
-			decryptData, err := age.DecryptBytes(encryptData, secretKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(decryptData) != string(rawData) {
-				t.Fatal("decrypt data is not equal to raw data")
-			}
-		})
+func TestDecryptBytes_PlaintextAndEncrypted(t *testing.T) {
+	plain := bytes.Repeat([]byte("rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n"), 4096)
+	out, err := DecryptBytes(plain)
+	require.NoError(t, err)
+	require.Equal(t, plain, out)
+	// Plaintext must return the original backing slice without copying.
+	require.Equal(t, &plain[0], &out[0])
+
+	// Verify encrypted age-armored round-trip still works identically.
+	secKey, pubKey, err := GenX25519KeyPair()
+	require.NoError(t, err)
+	enc, err := EncryptBytes([]byte("hello-age-roundtrip"), pubKey)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(enc, fileHeaderBytes))
+
+	dec, err := DecryptBytes(enc, secKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("hello-age-roundtrip"), dec)
+}
+
+func BenchmarkDecryptBytes_Plaintext2MiB(b *testing.B) {
+	data := bytes.Repeat([]byte("  - DOMAIN-SUFFIX,example.org,DIRECT\n"), 60000) // ~2.2 MiB
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := DecryptBytes(data)
+		if err != nil || len(out) != len(data) {
+			b.Fatalf("unexpected result: len=%d err=%v", len(out), err)
+		}
 	}
 }

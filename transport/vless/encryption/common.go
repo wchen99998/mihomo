@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -28,8 +29,17 @@ type CommonConn struct {
 	AEAD        *AEAD
 	PeerAEAD    *AEAD
 	PeerPadding []byte
+	readMu      sync.Mutex
+	writeMu     sync.Mutex
+	peerHeader  [5]byte
 	rawInput    bytes.Buffer // PeerInBytes
 	input       bytes.Reader // PeerCache
+}
+
+// VisionBuffers returns pointers to the internal read-ahead buffers used by XTLS Vision
+// when transitioning to direct copy without reflection or unsafe pointer arithmetic.
+func (c *CommonConn) VisionBuffers() (*bytes.Reader, *bytes.Buffer) {
+	return &c.input, &c.rawInput
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -43,21 +53,29 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	outBytes := pool.Get(5 + 8192 + 16)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	chunkCap := len(b)
+	if chunkCap > 8192 {
+		chunkCap = 8192
+	}
+	outBytes := pool.Get(5 + chunkCap + 16)
 	defer pool.Put(outBytes)
-	for n := 0; n < len(b); {
-		b := b[n:]
-		if len(b) > 8192 {
-			b = b[:8192] // for avoiding another copy() in peer's Read()
+	xorConn, isXor := c.Conn.(*XorConn)
+	written := 0
+	for written < len(b) {
+		chunk := b[written:]
+		if len(chunk) > 8192 {
+			chunk = chunk[:8192] // for avoiding another copy() in peer's Read()
 		}
-		n += len(b)
-		headerAndData := outBytes[:5+len(b)+16]
-		EncodeHeader(headerAndData, len(b)+16)
+		headerAndData := outBytes[:5+len(chunk)+16]
+		EncodeHeader(headerAndData, len(chunk)+16)
 		max := false
 		if bytes.Equal(c.AEAD.Nonce[:], MaxNonce) {
 			max = true
 		}
-		c.AEAD.Seal(headerAndData[:5], nil, b, headerAndData[:5])
+		c.AEAD.Seal(headerAndData[:5], nil, chunk, headerAndData[:5])
 		if max {
 			c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
 		}
@@ -65,17 +83,30 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 			headerAndData = append(c.PreWrite, headerAndData...)
 			c.PreWrite = nil
 		}
-		if _, err := c.Conn.Write(headerAndData); err != nil {
-			return 0, err
+		var nw int
+		var err error
+		if isXor {
+			nw, err = xorConn.writeInPlace(headerAndData)
+		} else {
+			nw, err = c.Conn.Write(headerAndData)
 		}
+		if err != nil {
+			if nw == len(headerAndData) {
+				written += len(chunk)
+			}
+			return written, err
+		}
+		written += len(chunk)
 	}
-	return len(b), nil
+	return written, nil
 }
 
 func (c *CommonConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	if c.PeerAEAD == nil { // client's 0-RTT
 		serverRandom := make([]byte, 16)
 		if _, err := io.ReadFull(c.Conn, serverRandom); err != nil {
@@ -98,11 +129,11 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if c.input.Len() > 0 {
 		return c.input.Read(b)
 	}
-	peerHeader := [5]byte{}
-	if _, err := io.ReadFull(c.Conn, peerHeader[:]); err != nil {
+	peerHeader := c.peerHeader[:]
+	if _, err := io.ReadFull(c.Conn, peerHeader); err != nil {
 		return 0, err
 	}
-	l, err := DecodeHeader(peerHeader[:]) // l: 17~17000
+	l, err := DecodeHeader(peerHeader) // l: 17~17000
 	if err != nil {
 		if c.Client != nil && errors.Is(err, ErrInvalidHeader) { // client's 0-RTT
 			c.Client.RWLock.Lock()
@@ -128,9 +159,9 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	}
 	var newAEAD *AEAD
 	if bytes.Equal(c.PeerAEAD.Nonce[:], MaxNonce) {
-		newAEAD = NewAEAD(append(peerHeader[:], peerData...), c.UnitedKey, c.UseAES)
+		newAEAD = NewAEAD(append(peerHeader, peerData...), c.UnitedKey, c.UseAES)
 	}
-	_, err = c.PeerAEAD.Open(dst[:0], nil, peerData, peerHeader[:])
+	_, err = c.PeerAEAD.Open(dst[:0], nil, peerData, peerHeader)
 	if newAEAD != nil {
 		c.PeerAEAD = newAEAD
 	}
@@ -150,14 +181,14 @@ type AEAD struct {
 }
 
 func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
-	k := make([]byte, 32)
-	blake3.DeriveKey(k, string(ctx), key)
+	var k [32]byte
+	blake3.DeriveKey(k[:], string(ctx), key)
 	var aead cipher.AEAD
 	if useAES {
-		block, _ := aes.NewCipher(k)
+		block, _ := aes.NewCipher(k[:])
 		aead, _ = cipher.NewGCM(block)
 	} else {
-		aead, _ = chacha20poly1305.New(k)
+		aead, _ = chacha20poly1305.New(k[:])
 	}
 	return &AEAD{AEAD: aead}
 }

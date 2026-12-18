@@ -3,12 +3,14 @@ package observable
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 type Observable[T any] struct {
 	iterable Iterable[T]
 	listener map[Subscription[T]]*Subscriber[T]
 	mux      sync.Mutex
+	count    atomic.Int64
 	done     bool
 	stopCh   chan struct{}
 }
@@ -29,9 +31,11 @@ func (o *Observable[T]) close() {
 	defer o.mux.Unlock()
 
 	o.done = true
-	for _, sub := range o.listener {
+	for k, sub := range o.listener {
 		sub.Close()
+		delete(o.listener, k)
 	}
+	o.count.Store(0)
 	close(o.stopCh)
 }
 
@@ -43,6 +47,7 @@ func (o *Observable[T]) Subscribe() (Subscription[T], error) {
 	}
 	subscriber := newSubscriber[T]()
 	o.listener[subscriber.Out()] = subscriber
+	o.count.Store(int64(len(o.listener)))
 	return subscriber.Out(), nil
 }
 
@@ -54,7 +59,12 @@ func (o *Observable[T]) UnSubscribe(sub Subscription[T]) {
 		return
 	}
 	delete(o.listener, sub)
+	o.count.Store(int64(len(o.listener)))
 	subscriber.Close()
+}
+
+func (o *Observable[T]) HasSubscribers() bool {
+	return o.count.Load() > 0
 }
 
 func NewObservable[T any](iter Iterable[T]) *Observable[T] {

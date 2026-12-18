@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/convert"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
@@ -18,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/dlclark/regexp2"
@@ -125,6 +127,9 @@ type proxySetProvider struct {
 	baseProvider
 	*resource.Fetcher[[]C.Proxy]
 	subscriptionInfo *SubscriptionInfo
+	lifecycleMu      sync.Mutex
+	closed           bool
+	committed        bool
 }
 
 func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
@@ -150,11 +155,26 @@ func (pp *proxySetProvider) Update() error {
 }
 
 func (pp *proxySetProvider) Initial() error {
-	if err := pp.baseProvider.Initial(); err != nil {
-		return err
-	}
 	_, err := pp.Fetcher.Initial()
 	if err != nil {
+		// Only commit fallback payload proxies if onCommit did not already
+		// commit fetched proxies (e.g. if vehicle.Write failed after commit).
+		pp.lifecycleMu.Lock()
+		if !pp.closed && !pp.committed {
+			if fallback := pp.Proxies(); len(fallback) > 0 {
+				if commitErr := outbound.CommitProxyList(fallback, nil); commitErr != nil {
+					log.Errorln("rejecting provider [%s] fallback proxies due to tailscale state-dir conflict: %v", pp.Name(), commitErr)
+					pp.baseProvider.setProxies([]C.Proxy{})
+				} else {
+					pp.committed = true
+				}
+			}
+		}
+		pp.lifecycleMu.Unlock()
+		_ = pp.baseProvider.Initial()
+		return err
+	}
+	if err := pp.baseProvider.Initial(); err != nil {
 		return err
 	}
 	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
@@ -176,7 +196,37 @@ func (pp *proxySetProvider) closeAllConnections() {
 	})
 }
 
+func (pp *proxySetProvider) commitProxies(proxies []C.Proxy) error {
+	pp.lifecycleMu.Lock()
+	defer pp.lifecycleMu.Unlock()
+	if pp.closed {
+		_ = outbound.CommitProxyList(nil, proxies)
+		return errors.New("proxy provider is closed")
+	}
+	oldProxies := pp.Proxies()
+	var oldCommitted []C.Proxy
+	if pp.committed {
+		oldCommitted = oldProxies
+	}
+	if err := outbound.CommitProxyList(proxies, oldCommitted); err != nil {
+		log.Errorln("rejecting provider [%s] proxy update due to tailscale state-dir conflict: %v", pp.Name(), err)
+		return err
+	}
+	if !pp.committed && len(oldProxies) > 0 {
+		// Retire any uncommitted fallback proxies replaced by the initial fetch.
+		_ = outbound.CommitProxyList(nil, oldProxies)
+	}
+	pp.baseProvider.setProxies(proxies)
+	pp.committed = true
+	return nil
+}
+
 func (pp *proxySetProvider) Close() error {
+	pp.lifecycleMu.Lock()
+	pp.closed = true
+	oldProxies := pp.Proxies()
+	_ = outbound.CommitProxyList(nil, oldProxies)
+	pp.lifecycleMu.Unlock()
 	_ = pp.baseProvider.Close()
 	return pp.Fetcher.Close()
 }
@@ -205,7 +255,8 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 		hc.setProxies(proxies)
 	}
 
-	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.setProxies)
+	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, nil)
+	fetcher.SetOnCommit(pd.commitProxies)
 	pd.Fetcher = fetcher
 	if httpVehicle, ok := vehicle.(*resource.HTTPVehicle); ok {
 		httpVehicle.SetInRead(func(resp *http.Response) {
@@ -233,7 +284,9 @@ type InlineProvider struct {
 
 type inlineProvider struct {
 	baseProvider
-	updateAt time.Time
+	updateAt    time.Time
+	lifecycleMu sync.Mutex
+	closed      bool
 }
 
 func (ip *inlineProvider) MarshalJSON() ([]byte, error) {
@@ -252,10 +305,32 @@ func (ip *inlineProvider) VehicleType() P.VehicleType {
 	return P.Inline
 }
 
+func (ip *inlineProvider) Initial() error {
+	ip.lifecycleMu.Lock()
+	if !ip.closed {
+		if err := outbound.CommitProxyList(ip.Proxies(), nil); err != nil {
+			ip.baseProvider.setProxies([]C.Proxy{})
+			ip.lifecycleMu.Unlock()
+			return err
+		}
+	}
+	ip.lifecycleMu.Unlock()
+	return ip.baseProvider.Initial()
+}
+
 func (ip *inlineProvider) Update() error {
 	// make api update happy
 	ip.updateAt = time.Now()
 	return nil
+}
+
+func (ip *inlineProvider) Close() error {
+	ip.lifecycleMu.Lock()
+	ip.closed = true
+	oldProxies := ip.Proxies()
+	_ = outbound.CommitProxyList(nil, oldProxies)
+	ip.lifecycleMu.Unlock()
+	return ip.baseProvider.Close()
 }
 
 func NewInlineProvider(name string, payload []map[string]any, parser resource.Parser[[]C.Proxy], hc *HealthCheck) (*InlineProvider, error) {
@@ -286,7 +361,7 @@ func NewInlineProvider(name string, payload []map[string]any, parser resource.Pa
 
 func (ip *InlineProvider) Close() error {
 	runtime.SetFinalizer(ip, nil)
-	return ip.baseProvider.Close()
+	return ip.inlineProvider.Close()
 }
 
 // CompatibleProvider for auto gc

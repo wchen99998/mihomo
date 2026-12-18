@@ -5,11 +5,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	N "github.com/metacubex/mihomo/common/net"
 
@@ -124,8 +128,208 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
 	header.Write(rw.Writer)
 	rw.Writer.WriteString("\r\n")
 	err = rw.Writer.Flush()
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
 
-	return conn, rw, err
+	return conn, rw, nil
+}
+
+type wsSession struct {
+	conn    net.Conn
+	writeMu sync.Mutex
+	closed  atomic.Bool
+	done    chan struct{}
+}
+
+var (
+	wsCloseProtocolError  = []byte{0x03, 0xea} // RFC 6455 close status 1002
+	wsCloseInvalidPayload = []byte{0x03, 0xef} // RFC 6455 close status 1007
+)
+
+func isValidWSCloseCode(code uint16) bool {
+	switch {
+	case code >= 1000 && code <= 1003:
+		return true
+	case code >= 1007 && code <= 1011:
+		return true
+	case code >= 3000 && code <= 4999:
+		return true
+	default:
+		return false
+	}
+}
+
+func newWSSession(conn net.Conn, rw *bufio.ReadWriter) *wsSession {
+	s := &wsSession{
+		conn: conn,
+		done: make(chan struct{}),
+	}
+	var r io.Reader = conn
+	if rw != nil && rw.Reader != nil {
+		r = rw.Reader
+	}
+	go s.readLoop(r)
+	return s
+}
+
+func (s *wsSession) Done() <-chan struct{} {
+	return s.done
+}
+
+func (s *wsSession) WriteText(p []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	return wsWriteServerText(s.conn, p)
+}
+
+func (s *wsSession) Close() error {
+	s.closed.Store(true)
+	return s.conn.Close()
+}
+
+func (s *wsSession) sendCloseBestEffort(payload []byte) {
+	if s.writeMu.TryLock() {
+		if s.closed.CompareAndSwap(false, true) {
+			_ = s.conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			_ = wsWriteServerMessage(s.conn, 0x8, payload)
+		}
+		s.writeMu.Unlock()
+	} else {
+		s.closed.Store(true)
+	}
+}
+
+// readLoop reads client-to-server RFC 6455 frames until EOF, read error,
+// protocol violation, or a Close control frame arrives. On exit it marks the
+// session closed, expires the write deadline to interrupt any blocked server
+// Write, and closes s.done.
+func (s *wsSession) readLoop(r io.Reader) {
+	defer func() {
+		s.closed.Store(true)
+		_ = s.conn.SetWriteDeadline(time.Now())
+		close(s.done)
+	}()
+
+	const (
+		opClose = 0x8
+		opPing  = 0x9
+		opPong  = 0xa
+	)
+
+	var (
+		hdr     [14]byte
+		ctrlBuf [125]byte
+	)
+	for {
+		if _, err := io.ReadFull(r, hdr[:2]); err != nil {
+			return
+		}
+		fin := hdr[0]&0x80 != 0
+		rsv := hdr[0] & 0x70
+		opcode := hdr[0] & 0x0f
+		masked := hdr[1]&0x80 != 0
+		rawLen := hdr[1] & 0x7f
+
+		// RFC 6455 §5.1 & §5.2: client frames MUST be masked, RSV bits MUST be 0
+		// (no extensions negotiated), and opcodes 0x3-0x7 are reserved.
+		if !masked || rsv != 0 || (opcode >= 0x3 && opcode <= 0x7) {
+			s.sendCloseBestEffort(wsCloseProtocolError)
+			return
+		}
+
+		isControl := opcode >= 0x8
+		// RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have length <= 125.
+		if isControl && (!fin || rawLen > 125) {
+			s.sendCloseBestEffort(wsCloseProtocolError)
+			return
+		}
+
+		payloadLen := uint64(rawLen)
+		switch rawLen {
+		case 126:
+			if _, err := io.ReadFull(r, hdr[2:4]); err != nil {
+				return
+			}
+			payloadLen = uint64(binary.BigEndian.Uint16(hdr[2:4]))
+		case 127:
+			if _, err := io.ReadFull(r, hdr[2:10]); err != nil {
+				return
+			}
+			payloadLen = binary.BigEndian.Uint64(hdr[2:10])
+		}
+
+		if _, err := io.ReadFull(r, hdr[10:14]); err != nil {
+			return
+		}
+		maskKey := hdr[10:14]
+
+		if isControl {
+			payload := ctrlBuf[:payloadLen]
+			if payloadLen > 0 {
+				if _, err := io.ReadFull(r, payload); err != nil {
+					return
+				}
+				for i := range payload {
+					payload[i] ^= maskKey[i&3]
+				}
+			}
+			switch opcode {
+			case opClose:
+				var closePayload []byte
+				switch {
+				case len(payload) == 1:
+					closePayload = wsCloseProtocolError
+				case len(payload) >= 2:
+					if !isValidWSCloseCode(binary.BigEndian.Uint16(payload[:2])) {
+						closePayload = wsCloseProtocolError
+					} else if len(payload) > 2 && !utf8.Valid(payload[2:]) {
+						closePayload = wsCloseInvalidPayload
+					} else {
+						closePayload = payload[:2]
+					}
+				}
+				s.sendCloseBestEffort(closePayload)
+				return
+			case opPing:
+				// Avoid blocking readLoop if a handler WriteText is stalled.
+				if s.writeMu.TryLock() {
+					if s.closed.Load() {
+						s.writeMu.Unlock()
+						return
+					}
+					_ = s.conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+					err := wsWriteServerMessage(s.conn, opPong, payload)
+					_ = s.conn.SetWriteDeadline(time.Time{})
+					s.writeMu.Unlock()
+					if err != nil {
+						return
+					}
+				}
+			case opPong:
+				// Valid unsolicited Pong; ignore.
+			default:
+				// Reserved control opcode.
+				s.sendCloseBestEffort(wsCloseProtocolError)
+				return
+			}
+			continue
+		}
+
+		if payloadLen > 0 {
+			if payloadLen > math.MaxInt64 {
+				s.sendCloseBestEffort(wsCloseProtocolError)
+				return
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(payloadLen)); err != nil {
+				return
+			}
+		}
+	}
 }
 
 // wsWriteServerMessage writes message to w, considering that caller represents server side.

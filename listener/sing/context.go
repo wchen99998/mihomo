@@ -12,7 +12,7 @@ import (
 
 type contextKey string
 
-var ctxKeyAdditions = contextKey("Additions")
+const ctxKeyAdditions contextKey = "Additions"
 
 func WithAdditions(ctx context.Context, additions ...inbound.Addition) context.Context {
 	return context.WithValue(ctx, ctxKeyAdditions, additions)
@@ -33,7 +33,7 @@ func getAdditions(ctx context.Context) (additions []inbound.Addition) {
 	return
 }
 
-var ctxKeyInAddr = contextKey("InAddr")
+const ctxKeyInAddr contextKey = "InAddr"
 
 func WithInAddr(ctx context.Context, inAddr net.Addr) context.Context {
 	return context.WithValue(ctx, ctxKeyInAddr, inAddr)

@@ -557,6 +557,9 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...interface{}) {
+			if !log.IsDebugEnabled() {
+				return
+			}
 			log.SingLogger.Debug(fmt.Sprintf("[WG](%s) %s", w.option.Name, fmt.Sprintf(format, args...)))
 		},
 		Errorf: func(format string, args ...interface{}) {
@@ -824,9 +827,10 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		if w.resolver != nil {
 			r = w.resolver
 		}
-		options := w.DialOptions()
-		options = append(options, dialer.WithResolver(r))
-		options = append(options, dialer.WithNetDialer(ipStackNetDialer{stack: w.tunDevice}))
+		baseOpts := w.DialOptions()
+		options := make([]dialer.Option, 0, len(baseOpts)+2)
+		options = append(options, baseOpts...)
+		options = append(options, dialer.WithResolver(r), dialer.WithNetDialer(ipStackNetDialer{stack: w.tunDevice}))
 		conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", metadata.RemoteAddress())
 	} else {
 		conn, err = w.tunDevice.DialTCP(ctx, "tcp", netip.AddrPort{}, metadata.AddrPort())

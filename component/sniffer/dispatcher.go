@@ -97,7 +97,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
 					replaceDomain := func(metadata *C.Metadata, host string) {
 						if sd.domainCanReplace(host) {
 							replaceDomain(metadata, host, overrideDest)
-						} else {
+						} else if log.IsDebugEnabled() {
 							log.Debugln("[Sniffer] Skip sni[%s]", host)
 						}
 					}
@@ -142,7 +142,9 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 		dst := metadata.AddrPort()
 		if !forceSniffer {
 			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
-				log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
+				if log.IsDebugEnabled() {
+					log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
+				}
 				return false
 			}
 		}
@@ -152,12 +154,16 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 			if !forceSniffer && shouldCacheSniffFailure(conn, err) {
 				sd.cacheSniffFailed(metadata)
 			}
-			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
+			if log.IsDebugEnabled() {
+				log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
+			}
 			return false
 		}
 
 		if !sd.domainCanReplace(host) {
-			log.Debugln("[Sniffer] Skip sni[%s]", host)
+			if log.IsDebugEnabled() {
+				log.Debugln("[Sniffer] Skip sni[%s]", host)
+			}
 			return false
 		}
 
@@ -172,11 +178,13 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
 	metadata.SniffHost = host
 	if overrideDest {
-		log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
-			metadata.NetWork,
-			metadata.SourceDetail(),
-			metadata.RemoteAddress(),
-			metadata.Host, host)
+		if log.IsDebugEnabled() {
+			log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
+				metadata.NetWork,
+				metadata.SourceDetail(),
+				metadata.RemoteAddress(),
+				metadata.Host, host)
+		}
 		metadata.Host = host
 		metadata.DstIP = netip.Addr{}
 	}
@@ -233,7 +241,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 		// The caller owns failure accounting and the connection lifetime. No
 		// initial data can be valid for a server-first protocol, so sniffing must
 		// not close the connection merely because this deadline expired.
-		log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
+		if log.IsDebugEnabled() {
+			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
+		}
 		return "", SnifferConfig{}, err
 	}
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
@@ -16,104 +18,158 @@ import (
 
 type Conn struct {
 	N.ExtendedConn
-	dst      *DstAddr
-	id       uuid.UUID
-	addons   *Addons
-	received bool
-	sent     bool
+	dst         *DstAddr
+	id          uuid.UUID
+	addons      *Addons
+	addonsBytes []byte
+	readMu      sync.Mutex
+	writeMu     sync.Mutex
+	received    atomic.Bool
+	sent        atomic.Bool
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
-	if !vc.received {
-		if err := vc.recvResponse(); err != nil {
-			return 0, err
+	if !vc.received.Load() {
+		vc.readMu.Lock()
+		if !vc.received.Load() {
+			if err := vc.recvResponse(); err != nil {
+				vc.readMu.Unlock()
+				return 0, err
+			}
+			vc.received.Store(true)
 		}
-		vc.received = true
+		vc.readMu.Unlock()
 	}
 	return vc.ExtendedConn.Read(b)
 }
 
 func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
-	if !vc.received {
-		if err := vc.recvResponse(); err != nil {
-			return err
+	if !vc.received.Load() {
+		vc.readMu.Lock()
+		if !vc.received.Load() {
+			if err := vc.recvResponse(); err != nil {
+				vc.readMu.Unlock()
+				return err
+			}
+			vc.received.Store(true)
 		}
-		vc.received = true
+		vc.readMu.Unlock()
 	}
 	return vc.ExtendedConn.ReadBuffer(buffer)
 }
 
 func (vc *Conn) Write(p []byte) (int, error) {
-	if !vc.sent {
-		if err := vc.sendRequest(p); err != nil {
-			return 0, err
+	if !vc.sent.Load() {
+		vc.writeMu.Lock()
+		if !vc.sent.Load() {
+			err := vc.sendRequest(p)
+			if err == nil {
+				vc.sent.Store(true)
+			}
+			vc.writeMu.Unlock()
+			if err != nil {
+				return 0, err
+			}
+			return len(p), nil
 		}
-		vc.sent = true
-		return len(p), nil
+		vc.writeMu.Unlock()
 	}
 
 	return vc.ExtendedConn.Write(p)
 }
 
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) error {
-	if !vc.sent {
-		if err := vc.sendRequest(buffer.Bytes()); err != nil {
+	if !vc.sent.Load() {
+		vc.writeMu.Lock()
+		if !vc.sent.Load() {
+			addonsBytes, err := vc.marshalAddons()
+			if err != nil {
+				vc.writeMu.Unlock()
+				buffer.Release()
+				return err
+			}
+			headerLen := vc.requestHeaderLen(len(addonsBytes))
+			downstreamHeadroom := N.CalculateFrontHeadroom(vc.ExtendedConn)
+			if buffer.Start() >= headerLen+downstreamHeadroom {
+				vc.writeRequestHeader(buffer.ExtendHeader(headerLen), addonsBytes)
+				err = vc.ExtendedConn.WriteBuffer(buffer)
+				if err == nil {
+					vc.sent.Store(true)
+				}
+				vc.writeMu.Unlock()
+				return err
+			}
+			err = vc.sendRequestWithAddons(buffer.Bytes(), addonsBytes)
+			buffer.Release()
+			if err == nil {
+				vc.sent.Store(true)
+			}
+			vc.writeMu.Unlock()
 			return err
 		}
-		vc.sent = true
-		return nil
+		vc.writeMu.Unlock()
 	}
 
 	return vc.ExtendedConn.WriteBuffer(buffer)
 }
 
-func (vc *Conn) sendRequest(p []byte) (err error) {
-	var addonsBytes []byte
+func (vc *Conn) marshalAddons() ([]byte, error) {
+	if vc.addonsBytes != nil {
+		return vc.addonsBytes, nil
+	}
 	if vc.addons != nil {
-		addonsBytes, err = proto.Marshal(vc.addons)
-		if err != nil {
-			return
-		}
+		return proto.Marshal(vc.addons)
 	}
+	return nil, nil
+}
 
-	requestLen := 1  // protocol version
-	requestLen += 16 // UUID
-	requestLen += 1  // addons length
-	requestLen += len(addonsBytes)
-	requestLen += 1 // command
+func (vc *Conn) requestHeaderLen(addonsLen int) int {
+	headerLen := 1 + 16 + 1 + addonsLen + 1 // version + uuid + addonsLen + addons + command
 	if !vc.dst.Mux {
-		requestLen += 2 // port
-		requestLen += 1 // addr type
-		requestLen += len(vc.dst.Addr)
+		headerLen += 2 + 1 + len(vc.dst.Addr) // port + addrType + addr
 	}
-	requestLen += len(p)
+	return headerLen
+}
 
-	buffer := buf.NewSize(requestLen)
+func (vc *Conn) writeRequestHeader(dst, addonsBytes []byte) {
+	off := 0
+	dst[off] = Version
+	off++
+	off += copy(dst[off:], vc.id[:])
+	dst[off] = byte(len(addonsBytes))
+	off++
+	off += copy(dst[off:], addonsBytes)
+	if vc.dst.Mux {
+		dst[off] = CommandMux
+		return
+	}
+	if vc.dst.UDP {
+		dst[off] = CommandUDP
+	} else {
+		dst[off] = CommandTCP
+	}
+	off++
+	binary.BigEndian.PutUint16(dst[off:off+2], vc.dst.Port)
+	off += 2
+	dst[off] = vc.dst.AddrType
+	off++
+	copy(dst[off:], vc.dst.Addr)
+}
+
+func (vc *Conn) sendRequest(p []byte) error {
+	addonsBytes, err := vc.marshalAddons()
+	if err != nil {
+		return err
+	}
+	return vc.sendRequestWithAddons(p, addonsBytes)
+}
+
+func (vc *Conn) sendRequestWithAddons(p, addonsBytes []byte) (err error) {
+	headerLen := vc.requestHeaderLen(len(addonsBytes))
+	buffer := buf.NewSize(headerLen + len(p))
 	defer buffer.Release()
 
-	buf.Must(
-		buffer.WriteByte(Version),              // protocol version
-		buf.Error(buffer.Write(vc.id.Bytes())), // 16 bytes of uuid
-		buffer.WriteByte(byte(len(addonsBytes))),
-		buf.Error(buffer.Write(addonsBytes)),
-	)
-
-	if vc.dst.Mux {
-		buf.Must(buffer.WriteByte(CommandMux))
-	} else {
-		if vc.dst.UDP {
-			buf.Must(buffer.WriteByte(CommandUDP))
-		} else {
-			buf.Must(buffer.WriteByte(CommandTCP))
-		}
-
-		binary.BigEndian.PutUint16(buffer.Extend(2), vc.dst.Port)
-		buf.Must(
-			buffer.WriteByte(vc.dst.AddrType),
-			buf.Error(buffer.Write(vc.dst.Addr)),
-		)
-	}
-
+	vc.writeRequestHeader(buffer.Extend(headerLen), addonsBytes)
 	buf.Must(buf.Error(buffer.Write(p)))
 
 	_, err = vc.ExtendedConn.Write(buffer.Bytes())
@@ -133,7 +189,9 @@ func (vc *Conn) recvResponse() (err error) {
 
 	length := int64(buffer[1])
 	if length != 0 { // addon data length > 0
-		io.CopyN(io.Discard, vc.ExtendedConn, length) // just discard
+		if _, err = io.CopyN(io.Discard, vc.ExtendedConn, length); err != nil { // just discard
+			return err
+		}
 	}
 
 	return
@@ -144,15 +202,15 @@ func (vc *Conn) Upstream() any {
 }
 
 func (vc *Conn) ReaderReplaceable() bool {
-	return vc.received
+	return vc.received.Load()
 }
 
 func (vc *Conn) WriterReplaceable() bool {
-	return vc.sent
+	return vc.sent.Load()
 }
 
 func (vc *Conn) NeedHandshake() bool {
-	return !vc.sent
+	return !vc.sent.Load()
 }
 
 // newConn return a Conn instance
@@ -161,6 +219,7 @@ func newConn(conn net.Conn, client *Client, dst *DstAddr) (net.Conn, error) {
 		ExtendedConn: N.NewExtendedConn(conn),
 		id:           client.uuid,
 		addons:       client.Addons,
+		addonsBytes:  client.addonsBytes,
 		dst:          dst,
 	}
 

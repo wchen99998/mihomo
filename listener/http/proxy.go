@@ -31,13 +31,27 @@ func (b *bodyWrapper) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
+var (
+	connectEstablished11 = []byte("HTTP/1.1 200 Connection established\r\n\r\n")
+	connectEstablished10 = []byte("HTTP/1.0 200 Connection established\r\n\r\n")
+)
+
 func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
-	additions = append(additions, inbound.Placeholder) // Add a placeholder for InUser
+	additions = append(additions[:len(additions):len(additions)], inbound.Placeholder) // Add a placeholder for InUser
 	inUserIdx := len(additions) - 1
-	client := newClient(c, tunnel, additions)
-	defer client.CloseIdleConnections()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var (
+		client *http.Client
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	defer func() {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+		if cancel != nil {
+			cancel()
+		}
+	}()
 	peekMutex := sync.Mutex{}
 
 	conn := N.NewBufferedConn(c)
@@ -67,7 +81,15 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 		if trusted {
 			if request.Method == http.MethodConnect {
 				// Manual writing to support CONNECT for http 1.0 (workaround for uplay client)
-				if _, err = fmt.Fprintf(conn, "HTTP/%d.%d %03d %s\r\n\r\n", request.ProtoMajor, request.ProtoMinor, http.StatusOK, "Connection established"); err != nil {
+				switch {
+				case request.ProtoMajor == 1 && request.ProtoMinor == 1:
+					_, err = conn.Write(connectEstablished11)
+				case request.ProtoMajor == 1 && request.ProtoMinor == 0:
+					_, err = conn.Write(connectEstablished10)
+				default:
+					_, err = fmt.Fprintf(conn, "HTTP/%d.%d %03d %s\r\n\r\n", request.ProtoMajor, request.ProtoMinor, http.StatusOK, "Connection established")
+				}
+				if err != nil {
 					break // close connection
 				}
 
@@ -92,7 +114,9 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 			// ensure there is a client with correct additions
 			// when the authenticated user changed, outbound client should close idle connections
 			if user != lastUser {
-				client.CloseIdleConnections()
+				if client != nil {
+					client.CloseIdleConnections()
+				}
 				lastUser = user
 			}
 
@@ -102,6 +126,10 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 			if request.URL.Scheme == "" || request.URL.Host == "" {
 				resp = responseWith(request, http.StatusBadRequest)
 			} else {
+				if client == nil {
+					client = newClient(c, tunnel, additions)
+					ctx, cancel = context.WithCancel(context.Background())
+				}
 				request = request.WithContext(ctx)
 
 				startBackgroundRead := func() {

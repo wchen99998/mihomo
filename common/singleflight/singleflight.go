@@ -114,8 +114,8 @@ func (g *Group[T]) Do(key string, fn func() (T, error)) (v T, err error, shared 
 	g.m[key] = c
 	g.mu.Unlock()
 
-	g.doCall(c, key, fn)
-	return c.val, c.err, c.dups > 0
+	shared = g.doCall(c, key, fn)
+	return c.val, c.err, shared
 }
 
 // DoChan is like Do but returns a channel that will receive the
@@ -145,7 +145,7 @@ func (g *Group[T]) DoChan(key string, fn func() (T, error)) <-chan Result[T] {
 }
 
 // doCall handles the single call for a key.
-func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
+func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) (shared bool) {
 	normalReturn := false
 	recovered := false
 
@@ -160,6 +160,7 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		c.wg.Done()
+		shared = c.dups > 0
 		if g.m[key] == c && !g.StoreResult {
 			delete(g.m, key)
 		}
@@ -206,6 +207,7 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
 	if !normalReturn {
 		recovered = true
 	}
+	return
 }
 
 // Forget tells the singleflight to forget about a key.  Future calls

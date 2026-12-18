@@ -116,6 +116,7 @@ func (m *ReuseManager) cleanupLocked(now time.Time) {
 		}
 		kept = append(kept, entry)
 	}
+	clear(m.entries[len(kept):])
 	m.entries = kept
 }
 

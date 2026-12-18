@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"errors"
 	"net/netip"
 	"strings"
 	"time"
@@ -152,7 +153,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 			q := r.Question[0]
 
 			host := strings.TrimRight(q.Name, ".")
-			if skipper.ShouldSkipped(host) {
+			if host == "" || skipper.ShouldSkipped(host) {
 				return next(ctx, r)
 			}
 
@@ -163,6 +164,9 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 					return handleMsgWithEmptyAnswer(r), nil
 				}
 				ip := fakePool.Lookup(host)
+				if !ip.IsValid() {
+					return nil, errors.New("fake-ip allocation failed")
+				}
 				rr = &D.A{
 					Hdr: D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
 					A:   ip.AsSlice(),
@@ -172,6 +176,9 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 					return handleMsgWithEmptyAnswer(r), nil
 				}
 				ip := fakePool6.Lookup(host)
+				if !ip.IsValid() {
+					return nil, errors.New("fake-ip allocation failed")
+				}
 				rr = &D.AAAA{
 					Hdr:  D.RR_Header{Name: q.Name, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
 					AAAA: ip.AsSlice(),
@@ -209,7 +216,9 @@ func withResolver(resolver resolver.Resolver, ipv6 bool) handler {
 
 		msg, err := resolver.ExchangeContext(ctx, r)
 		if err != nil {
-			log.Debugln("[DNS Server] Exchange %s failed: %v", q.String(), err)
+			if log.IsDebugEnabled() {
+				log.Debugln("[DNS Server] Exchange %s failed: %v", q.String(), err)
+			}
 			return msg, err
 		}
 		msg.SetRcode(r, msg.Rcode)

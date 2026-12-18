@@ -59,6 +59,7 @@ type server struct {
 	maxRealmsPerIP int
 	proxyHeader    string
 	realmIDPattern *regexp.Regexp
+	reaperWake     chan struct{}
 }
 
 func newServer(cfg serverConfig) *server {
@@ -75,6 +76,16 @@ func newServer(cfg serverConfig) *server {
 		maxRealmsPerIP: cfg.maxRealmsPerIP,
 		proxyHeader:    cfg.proxyHeader,
 		realmIDPattern: pat,
+		reaperWake:     make(chan struct{}, 1),
+	}
+}
+
+func (s *server) notifyReaper() {
+	if s.reaperWake != nil {
+		select {
+		case s.reaperWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -186,13 +197,49 @@ func (s *server) sendEvent(sess *session, ev sessionEvent) bool {
 }
 
 func (s *server) reaper(ctx context.Context) {
-	t := time.NewTicker(reaperInterval)
-	defer t.Stop()
+	s.reaperWithInterval(ctx, reaperInterval)
+}
+
+func (s *server) reaperWithInterval(ctx context.Context, interval time.Duration) {
+	var (
+		t       *time.Ticker
+		tickerC <-chan time.Time
+	)
+	stopTicker := func() {
+		if t != nil {
+			t.Stop()
+			t = nil
+			tickerC = nil
+		}
+	}
+	defer stopTicker()
+
+	ensureTicker := func() {
+		if t == nil {
+			t = time.NewTicker(interval)
+			tickerC = t.C
+		}
+	}
+
+	s.mu.Lock()
+	hasSessions := len(s.sessions) > 0
+	s.mu.Unlock()
+	if hasSessions {
+		ensureTicker()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-s.reaperWake:
+			s.mu.Lock()
+			has := len(s.sessions) > 0
+			s.mu.Unlock()
+			if has {
+				ensureTicker()
+			}
+		case <-tickerC:
 			s.mu.Lock()
 			now := time.Now()
 			var expired []*session
@@ -201,13 +248,25 @@ func (s *server) reaper(ctx context.Context) {
 					expired = append(expired, sess)
 				}
 			}
+			empty := len(s.sessions) == 0
 			s.mu.Unlock()
 			for _, sess := range expired {
 				if s.removeExpiredSession(sess, now) {
 					debugf("session expired realm=%s session=%s", sess.realmID, sess.id)
 				}
 			}
+			if empty {
+				stopTicker()
+				continue
+			}
+			if len(expired) > 0 {
+				s.mu.Lock()
+				empty = len(s.sessions) == 0
+				s.mu.Unlock()
+				if empty {
+					stopTicker()
+				}
+			}
 		}
 	}
-
 }

@@ -997,6 +997,18 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		return nil, nil, err
 	}
 
+	var providerProxyLists [][]C.Proxy
+	for _, pd := range providersMap {
+		if pd != nil {
+			if ps := pd.Proxies(); len(ps) > 0 {
+				providerProxyLists = append(providerProxyLists, ps)
+			}
+		}
+	}
+	if err := outbound.ValidateTailscaleStateDirs(proxies, providerProxyLists...); err != nil {
+		return nil, nil, err
+	}
+
 	return proxies, providersMap, nil
 }
 
@@ -1098,7 +1110,19 @@ func verifySubRuleCircularReferences(n string, subRules map[string][]C.Rule, arr
 }
 
 func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string) ([]C.Rule, error) {
-	var rules []C.Rule
+	rules := make([]C.Rule, 0, len(rulesConfig))
+
+	// Intern rule targets to canonical proxy/sub-rule keys so rules do not pin
+	// the full raw YAML rule lines in memory after config parsing finishes.
+	targetCanon := make(map[string]string, len(proxies)+len(subRules))
+	for k := range proxies {
+		targetCanon[k] = k
+	}
+	for k := range subRules {
+		if _, ok := targetCanon[k]; !ok {
+			targetCanon[k] = k
+		}
+	}
 
 	// parse rules
 	for idx, line := range rulesConfig {
@@ -1112,6 +1136,18 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders 
 				return nil, fmt.Errorf("%s[%d] [%s] error: proxy [%s] not found", format, idx, line, target)
 			} else if _, ok = subRules[target]; !ok {
 				return nil, fmt.Errorf("%s[%d] [%s] error: sub-rule [%s] not found", format, idx, line, target)
+			}
+		}
+		if canon, ok := targetCanon[target]; ok {
+			target = canon
+		}
+		if payload != "" {
+			switch tp {
+			case "IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "MATCH":
+				// Parsed into compact value types without retaining the payload string.
+			default:
+				// Detach retained payload strings from the raw YAML rule line.
+				payload = strings.Clone(payload)
 			}
 		}
 
@@ -1202,10 +1238,63 @@ func hostWithDefaultPort(host string, defPort string) (string, error) {
 	return net.JoinHostPort(hostname, port), nil
 }
 
+func parseTailscaleNameServer(raw string) (addr string, params map[string]string, ok bool, err error) {
+	lower := strings.ToLower(raw)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "ts://"):
+		rest = raw[len("ts://"):]
+	case strings.HasPrefix(lower, "tailscale://"):
+		rest = raw[len("tailscale://"):]
+	default:
+		return "", nil, false, nil
+	}
+	params = map[string]string{}
+	if hashIdx := strings.IndexByte(rest, '#'); hashIdx >= 0 {
+		fragment := rest[hashIdx+1:]
+		rest = rest[:hashIdx]
+		if fragment != "" {
+			for _, s := range strings.Split(fragment, "&") {
+				if s == "" {
+					continue
+				}
+				arr := strings.SplitN(s, "=", 2)
+				if len(arr) == 2 {
+					params[arr[0]] = arr[1]
+				}
+			}
+		}
+	}
+	if rest == "" {
+		return "", nil, true, errors.New("missing Tailscale proxy name")
+	}
+	decoded, unescapeErr := url.PathUnescape(rest)
+	if unescapeErr != nil {
+		return "", nil, true, fmt.Errorf("invalid Tailscale proxy name encoding: %w", unescapeErr)
+	}
+	if decoded == "" {
+		return "", nil, true, errors.New("missing Tailscale proxy name")
+	}
+	return decoded, params, true, nil
+}
+
 func parseNameServer(servers []string, respectRules bool, preferH3 bool) ([]dns.NameServer, error) {
 	var nameservers []dns.NameServer
 
 	for idx, server := range servers {
+		if tsAddr, tsParams, isTS, tsErr := parseTailscaleNameServer(strings.TrimSpace(server)); isTS {
+			if tsErr != nil {
+				return nil, fmt.Errorf("DNS NameServer[%d] format error: %s", idx, tsErr.Error())
+			}
+			nameservers = append(nameservers, dns.NameServer{
+				Net:      "tailscale",
+				Addr:     tsAddr,
+				Params:   tsParams,
+				PreferH3: preferH3,
+			})
+			continue
+		}
+
 		server = parsePureDNSServer(server)
 		u, err := url.Parse(server)
 		if err != nil {

@@ -30,6 +30,10 @@ type DomainTrie[T any] struct {
 // as well as for misplaced wildcards (see below). The error describes why the
 // invalid Clash-style domain pattern was rejected.
 func ValidAndSplitDomain(domain string) ([]string, error) {
+	return validAndSplitDomain(domain, nil)
+}
+
+func validAndSplitDomain(domain string, dst []string) ([]string, error) {
 	originalDomain := domain
 	if domain == "" {
 		return nil, invalidDomainError(originalDomain, "domain is empty")
@@ -49,7 +53,22 @@ func ValidAndSplitDomain(domain string) ([]string, error) {
 	}
 
 	domain = strings.ToLower(domain)
-	parts := strings.Split(domain, domainStep)
+	var parts []string
+	if dst != nil {
+		parts = dst[:0]
+		s := domain
+		for {
+			idx := strings.IndexByte(s, '.')
+			if idx < 0 {
+				parts = append(parts, s)
+				break
+			}
+			parts = append(parts, s[:idx])
+			s = s[idx+1:]
+		}
+	} else {
+		parts = strings.Split(domain, domainStep)
+	}
 	// A single part must be non-empty (rejects ""); for multi-part domains every
 	// segment after the first must be non-empty (rejects "a..b", "a.", ".."),
 	// while an empty first segment is allowed as the ".example.com" dot-wildcard.
@@ -137,7 +156,11 @@ func (t *DomainTrie[T]) insert(parts []string, data T) {
 // 2. wildcard domain
 // 2. dot wildcard domain
 func (t *DomainTrie[T]) Search(domain string) *Node[T] {
-	parts, err := ValidAndSplitDomain(domain)
+	if t.IsEmpty() {
+		return nil
+	}
+	var labels [8]string
+	parts, err := validAndSplitDomain(domain, labels[:0])
 	if err != nil || parts[0] == "" {
 		return nil
 	}

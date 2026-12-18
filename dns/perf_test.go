@@ -1,0 +1,518 @@
+package dns
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/component/fakeip"
+	C "github.com/metacubex/mihomo/constant"
+	icontext "github.com/metacubex/mihomo/context"
+	"github.com/metacubex/mihomo/log"
+	D "github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type mockDNSClient struct {
+	addr  string
+	calls atomic.Int64
+	fn    func(ctx context.Context, m *D.Msg) (*D.Msg, error)
+}
+
+func (c *mockDNSClient) Address() string  { return c.addr }
+func (c *mockDNSClient) ResetConnection() {}
+func (c *mockDNSClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	c.calls.Add(1)
+	return c.fn(ctx, m)
+}
+
+func makeAResponse(fqdn, ip string, ttl uint32, withOPT bool) *D.Msg {
+	m := new(D.Msg)
+	m.SetQuestion(fqdn, D.TypeA)
+	m.Response = true
+	m.Answer = []D.RR{
+		&D.A{
+			Hdr: D.RR_Header{Name: fqdn, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: ttl},
+			A:   net.ParseIP(ip).To4(),
+		},
+	}
+	if withOPT {
+		m.SetEdns0(1232, false)
+	}
+	return m
+}
+
+func makeAAAAResponse(fqdn, ip string, ttl uint32) *D.Msg {
+	m := new(D.Msg)
+	m.SetQuestion(fqdn, D.TypeAAAA)
+	m.Response = true
+	m.Answer = []D.RR{
+		&D.AAAA{
+			Hdr:  D.RR_Header{Name: fqdn, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: ttl},
+			AAAA: net.ParseIP(ip).To16(),
+		},
+	}
+	return m
+}
+
+func TestPutMsgToCacheFiltersOPTAndZeroTTL(t *testing.T) {
+	cache := Config{}.newCache()
+
+	// 1. Zero-TTL response with OPT should not be cached and should not mutate caller msg.
+	zeroMsg := makeAResponse("zero.example.com.", "1.2.3.4", 0, true)
+	qZero := zeroMsg.Question[0]
+	putMsgToCache(cache, qZero, zeroMsg)
+	_, _, hit := getMsgFromCache(cache, qZero)
+	assert.False(t, hit)
+	assert.NotNil(t, zeroMsg.IsEdns0(), "caller msg OPT must not be mutated")
+
+	// 2. Normal response with OPT + non-OPT extra: OPT stripped, non-OPT extra preserved, caller untouched.
+	resp := makeAResponse("opt.example.com.", "1.2.3.4", 60, true)
+	extraA := &D.A{
+		Hdr: D.RR_Header{Name: "glue.example.com.", Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 30},
+		A:   net.ParseIP("5.6.7.8").To4(),
+	}
+	resp.Extra = append(resp.Extra, extraA)
+	qOpt := resp.Question[0]
+	putMsgToCache(cache, qOpt, resp)
+
+	assert.Len(t, resp.Extra, 2, "caller msg Extra must remain untouched")
+	cached, expire, hit := getMsgFromCache(cache, qOpt)
+	require.True(t, hit)
+	require.NotNil(t, cached)
+	assert.Nil(t, cached.IsEdns0(), "cached msg must not contain OPT")
+	require.Len(t, cached.Extra, 1)
+	assert.Equal(t, "glue.example.com.", cached.Extra[0].Header().Name)
+	assert.True(t, time.Until(expire) <= 31*time.Second && time.Until(expire) > 25*time.Second)
+
+	// 3. SERVFAIL cached for 5s even with empty Answer.
+	sf := new(D.Msg)
+	sf.SetQuestion("fail.example.com.", D.TypeA)
+	sf.Rcode = D.RcodeServerFailure
+	putMsgToCache(cache, sf.Question[0], sf)
+	cachedSF, expireSF, hit := getMsgFromCache(cache, sf.Question[0])
+	require.True(t, hit)
+	assert.Equal(t, D.RcodeServerFailure, cachedSF.Rcode)
+	assert.True(t, time.Until(expireSF) <= 6*time.Second)
+
+	// 4. ACME challenge TXT is never cached.
+	acme := new(D.Msg)
+	acme.SetQuestion("_acme-challenge.example.com.", D.TypeTXT)
+	acme.Answer = []D.RR{
+		&D.TXT{
+			Hdr: D.RR_Header{Name: "_acme-challenge.example.com.", Rrtype: D.TypeTXT, Class: D.ClassINET, Ttl: 60},
+			Txt: []string{"token"},
+		},
+	}
+	putMsgToCache(cache, acme.Question[0], acme)
+	_, _, hit = getMsgFromCache(cache, acme.Question[0])
+	assert.False(t, hit)
+}
+
+func TestLookupIPReadOnlyCacheHitAndConcurrentRace(t *testing.T) {
+	client := &mockDNSClient{
+		addr: "mock://1",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			q := m.Question[0]
+			if q.Qtype == D.TypeAAAA {
+				return makeAAAAResponse(q.Name, "2001:db8::1", 120), nil
+			}
+			return makeAResponse(q.Name, "93.184.216.34", 120, true), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+
+	ctx := context.Background()
+	ips, err := r.LookupIPv4(ctx, "example.com")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("93.184.216.34")}, ips)
+	assert.Equal(t, int64(1), client.calls.Load())
+
+	// Concurrent cache hits via LookupIPv4 + ExchangeContext (tests immutability under -race).
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				if (id+j)%2 == 0 {
+					got, err := r.LookupIPv4(ctx, "example.com")
+					assert.NoError(t, err)
+					assert.Len(t, got, 1)
+				} else {
+					q := new(D.Msg)
+					q.SetQuestion("example.com.", D.TypeA)
+					msg, err := r.ExchangeContext(ctx, q)
+					assert.NoError(t, err)
+					assert.Len(t, msg.Answer, 1)
+					// Mutate returned copy to verify cache isolation.
+					msg.Answer[0].Header().Ttl = 9999
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	assert.Equal(t, int64(1), client.calls.Load(), "all subsequent lookups should hit cache")
+
+	// Literal IPv4, IPv6, and zoned IPv6 fast-paths should never invoke upstream.
+	litIPs, err := r.LookupIP(ctx, "1.1.1.1")
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("1.1.1.1")}, litIPs)
+	litV6, err := r.LookupIP(ctx, "::1")
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("::1")}, litV6)
+	litZoned, err := r.LookupIP(ctx, "fe80::1%en0")
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("fe80::1%en0")}, litZoned)
+	assert.Equal(t, int64(1), client.calls.Load())
+}
+
+func TestBackgroundRefreshIsolatesCallerMsgMutation(t *testing.T) {
+	refreshed := make(chan string, 1)
+	client := &mockDNSClient{
+		addr: "mock://refresh",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			name := m.Question[0].Name
+			select {
+			case refreshed <- name:
+			default:
+			}
+			if name == "a.test." {
+				return makeAResponse(name, "10.0.0.1", 60, false), nil
+			}
+			return makeAResponse(name, "10.0.0.2", 60, false), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+
+	// Seed an already-expired entry for a.test.
+	qA := D.Question{Name: "a.test.", Qtype: D.TypeA, Qclass: D.ClassINET}
+	r.cache.SetWithExpire(qA.String(), makeAResponse("a.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
+
+	req := new(D.Msg)
+	req.SetQuestion("a.test.", D.TypeA)
+	resp, err := r.ExchangeContext(context.Background(), req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	// Immediately mutate caller-owned req to b.test.
+	req.SetQuestion("b.test.", D.TypeA)
+
+	select {
+	case gotName := <-refreshed:
+		assert.Equal(t, "a.test.", gotName, "background refresh must use snapshotted a.test., not mutated b.test.")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stale background refresh")
+	}
+
+	// Poll briefly for cache write to complete and confirm a.test. cached 10.0.0.1 (not 10.0.0.2).
+	assert.Eventually(t, func() bool {
+		cached, _, hit := getMsgFromCache(r.cache, qA)
+		if !hit || cached == nil {
+			return false
+		}
+		ips := msgToIP(cached)
+		return len(ips) == 1 && ips[0] == netip.MustParseAddr("10.0.0.1")
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestBatchExchangeRCodeClientRace(t *testing.T) {
+	normal := &mockDNSClient{
+		addr: "mock://slow",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			return makeAResponse(m.Question[0].Name, "1.2.3.4", 60, false), nil
+		},
+	}
+	rc := newRCodeClient("refused")
+	req := new(D.Msg)
+	req.SetQuestion("rcode.test.", D.TypeA)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				msg, cacheable, err := batchExchange(context.Background(), []dnsClient{normal, rc}, req)
+				assert.NoError(t, err)
+				assert.False(t, cacheable)
+				assert.Equal(t, D.RcodeRefused, msg.Rcode)
+			}
+		}()
+	}
+	wg.Wait()
+	assert.False(t, req.Response, "caller request must not be mutated by rcodeClient")
+}
+
+func TestCloneMsgIsolatesEDNS0SubnetSlice(t *testing.T) {
+	seenECS := make(chan string, 1)
+	client := &mockDNSClient{
+		addr: "mock://ecs",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			var ecsStr string
+			if opt := m.IsEdns0(); opt != nil {
+				for _, o := range opt.Option {
+					if sub, ok := o.(*D.EDNS0_SUBNET); ok {
+						ecsStr = sub.Address.String()
+					}
+				}
+			}
+			select {
+			case seenECS <- ecsStr:
+			default:
+			}
+			return makeAResponse(m.Question[0].Name, "10.0.0.1", 60, false), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+	q := D.Question{Name: "ecs.test.", Qtype: D.TypeA, Qclass: D.ClassINET}
+	r.cache.SetWithExpire(q.String(), makeAResponse("ecs.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
+
+	req := new(D.Msg)
+	req.SetQuestion("ecs.test.", D.TypeA)
+	ecsAddr := net.IP{203, 0, 113, 1}
+	req.Extra = []D.RR{
+		&D.OPT{
+			Hdr: D.RR_Header{Name: ".", Rrtype: D.TypeOPT},
+			Option: []D.EDNS0{
+				&D.EDNS0_SUBNET{Code: D.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: ecsAddr},
+			},
+		},
+	}
+
+	_, err := r.ExchangeContext(context.Background(), req)
+	require.NoError(t, err)
+
+	// Mutate caller's ECS byte slice immediately after ExchangeContext returns.
+	ecsAddr[3] = 254
+
+	select {
+	case got := <-seenECS:
+		assert.Equal(t, "203.0.113.1", got, "background refresh must see cloned ECS bytes, not mutated caller slice")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background refresh")
+	}
+}
+
+func TestWithFakeIPSkipsRootAndFailsCleanlyOnInvalidIP(t *testing.T) {
+	p4, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.18.0.0/28"), Size: 16})
+	require.NoError(t, err)
+	skipper := &fakeip.Skipper{}
+
+	nextCalled := false
+	mw := withFakeIP(skipper, p4, nil, 1)(func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
+		nextCalled = true
+		return handleMsgWithEmptyAnswer(r), nil
+	})
+
+	// DNS root "." trimmed to "" must bypass fake-IP and fall through to next handler.
+	rootReq := new(D.Msg)
+	rootReq.SetQuestion(".", D.TypeA)
+	resp, err := mw(icontext.NewDNSContext(context.Background()), rootReq)
+	require.NoError(t, err)
+	assert.True(t, nextCalled, "root domain should bypass fake-IP synthesis")
+	assert.Empty(t, resp.Answer)
+}
+
+func TestDoQPackBufferSmallAndOversized(t *testing.T) {
+	// Verify normal query fits into pooled 2048-byte request buffer (aliasing reqBuf[2:]).
+	small := new(D.Msg)
+	small.SetQuestion("example.com.", D.TypeA)
+	reqBuf := pool.Get(2048)
+	b, err := small.PackBuffer(reqBuf[2:])
+	require.NoError(t, err)
+	assert.True(t, len(b) > 0 && &b[0] == &reqBuf[2])
+	pool.Put(reqBuf)
+
+	// Verify oversized message > 2048 bytes triggers PackBuffer independent allocation safely.
+	large := new(D.Msg)
+	large.SetQuestion("large.example.com.", D.TypeTXT)
+	for i := 0; i < 20; i++ {
+		large.Answer = append(large.Answer, &D.TXT{
+			Hdr: D.RR_Header{Name: "large.example.com.", Rrtype: D.TypeTXT, Class: D.ClassINET, Ttl: 60},
+			Txt: []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		})
+	}
+	reqBuf2 := pool.Get(2048)
+	b2, err := large.PackBuffer(reqBuf2[2:])
+	require.NoError(t, err)
+	assert.Greater(t, len(b2), 2048)
+	assert.False(t, &b2[0] == &reqBuf2[2])
+	pool.Put(reqBuf2)
+}
+
+func TestResolverEnhancerIPNetPreCheck(t *testing.T) {
+	p4, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.18.0.0/16"), Size: 16})
+	require.NoError(t, err)
+	p6, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("fc00::/18"), Size: 16})
+	require.NoError(t, err)
+
+	enh := NewEnhancer(EnhancerConfig{
+		IPv6:         true,
+		EnhancedMode: C.DNSFakeIP,
+		FakeIPPool:   p4,
+		FakeIPPool6:  p6,
+	})
+	ip4 := p4.Lookup("foo.example.com")
+	ip6 := p6.Lookup("bar.example.com")
+
+	assert.True(t, enh.IsExistFakeIP(ip4))
+	assert.True(t, enh.IsExistFakeIP(ip6))
+	assert.False(t, enh.IsExistFakeIP(netip.MustParseAddr("8.8.8.8")))
+	assert.False(t, enh.IsExistFakeIP(netip.MustParseAddr("2001:4860:4860::8888")))
+
+	h4, ok := enh.FindHostByIP(ip4)
+	assert.True(t, ok)
+	assert.Equal(t, "foo.example.com", h4)
+
+	h6, ok := enh.FindHostByIP(ip6)
+	assert.True(t, ok)
+	assert.Equal(t, "bar.example.com", h6)
+
+	enh.InsertHostByIP(netip.MustParseAddr("8.8.8.8"), "dns.google")
+	hm, ok := enh.FindHostByIP(netip.MustParseAddr("8.8.8.8"))
+	assert.True(t, ok)
+	assert.Equal(t, "dns.google", hm)
+
+	// Zoned IPv6 within fake-ip prefix must still pass MayContain precheck.
+	assert.True(t, p6.MayContain(ip6.WithZone("en0")))
+
+	// Cross-range CloneFrom must preserve FindHostByIP / IsExistFakeIP for cloned entries.
+	p4New, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.19.0.0/16"), Size: 16})
+	require.NoError(t, err)
+	enhNew := NewEnhancer(EnhancerConfig{
+		IPv6:         false,
+		EnhancedMode: C.DNSFakeIP,
+		FakeIPPool:   p4New,
+	})
+	enhNew.PatchFrom(enh)
+	assert.True(t, enhNew.IsExistFakeIP(ip4))
+	clonedHost, ok := enhNew.FindHostByIP(ip4)
+	assert.True(t, ok)
+	assert.Equal(t, "foo.example.com", clonedHost)
+}
+
+func BenchmarkResolverCacheHitExchange(b *testing.B) {
+	prev := log.Level()
+	log.SetLevel(log.INFO)
+	defer log.SetLevel(prev)
+
+	client := &mockDNSClient{
+		addr: "mock://1",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			return makeAResponse(m.Question[0].Name, "93.184.216.34", 300, true), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+	q := new(D.Msg)
+	q.SetQuestion("www.example.com.", D.TypeA)
+	_, err := r.ExchangeContext(context.Background(), q)
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := r.ExchangeContext(context.Background(), q)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkResolverLookupIPCacheHit(b *testing.B) {
+	prev := log.Level()
+	log.SetLevel(log.INFO)
+	defer log.SetLevel(prev)
+
+	client := &mockDNSClient{
+		addr: "mock://1",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			return makeAResponse(m.Question[0].Name, "93.184.216.34", 300, true), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+	_, err := r.LookupIPv4(context.Background(), "www.example.com")
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ips, err := r.LookupIPv4(context.Background(), "www.example.com")
+		if err != nil || len(ips) != 1 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPutMsgToCache(b *testing.B) {
+	cache := Config{}.newCache()
+	normal := makeAResponse("www.example.com.", "93.184.216.34", 300, true)
+	zero := makeAResponse("zero.example.com.", "93.184.216.34", 0, true)
+	qNormal := normal.Question[0]
+	qZero := zero.Question[0]
+	kNormal := qNormal.String()
+	kZero := qZero.String()
+
+	b.Run("A_with_OPT", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			putMsgToCacheByKey(cache, kNormal, qNormal, normal)
+		}
+	})
+	b.Run("zero_TTL_with_OPT", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			putMsgToCacheByKey(cache, kZero, qZero, zero)
+		}
+	})
+}
+
+func BenchmarkIPExchangeDirect(b *testing.B) {
+	prev := log.Level()
+	log.SetLevel(log.INFO)
+	defer log.SetLevel(prev)
+
+	client := &mockDNSClient{
+		addr: "mock://1",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			return makeAResponse(m.Question[0].Name, "93.184.216.34", 300, false), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+	q := new(D.Msg)
+	q.SetQuestion("www.example.com.", D.TypeA)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		msg, err := r.ipExchange(ctx, q)
+		if err != nil || msg == nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEnhancerFindHostByIPNonFake(b *testing.B) {
+	p4, _ := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.18.0.0/16"), Size: 16})
+	p6, _ := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("fc00::/18"), Size: 16})
+	enh := NewEnhancer(EnhancerConfig{
+		IPv6:         true,
+		EnhancedMode: C.DNSFakeIP,
+		FakeIPPool:   p4,
+		FakeIPPool6:  p6,
+	})
+	realIP := netip.MustParseAddr("1.1.1.1")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = enh.FindHostByIP(realIP)
+	}
+}

@@ -3,6 +3,8 @@ package common
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"weak"
 
 	"github.com/metacubex/mihomo/component/geodata"
 	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
@@ -12,9 +14,16 @@ import (
 	"github.com/metacubex/mihomo/log"
 )
 
+type cachedGeoSiteMatcher struct {
+	gen   uint64
+	entry weak.Pointer[geodata.GeoSiteEntry]
+}
+
 type GEOSITE struct {
 	Base
 	country    string
+	selector   *geodata.GeoSiteSelector
+	cached     atomic.Pointer[cachedGeoSiteMatcher]
 	adapter    string
 	recodeSize int
 }
@@ -49,11 +58,30 @@ func (gs *GEOSITE) Payload() string {
 }
 
 func (gs *GEOSITE) GetDomainMatcher() (router.DomainMatcher, error) {
-	matcher, err := geodata.LoadGeoSiteMatcher(gs.country)
+	gen := geodata.GeoSiteGeneration()
+	if cached := gs.cached.Load(); cached != nil && cached.gen == gen {
+		if entry := cached.entry.Value(); entry != nil {
+			return entry.Matcher, nil
+		}
+	}
+	sel := gs.selector
+	if sel == nil {
+		var err error
+		sel, err = geodata.ParseGeoSiteSelector(gs.country)
+		if err != nil {
+			return nil, fmt.Errorf("load GeoSite data error, %w", err)
+		}
+	}
+	entry, loadedGen, err := geodata.LoadGeoSiteEntryBySelector(sel)
 	if err != nil {
 		return nil, fmt.Errorf("load GeoSite data error, %w", err)
 	}
-	return matcher, nil
+	// Hold only a weak.Pointer so ClearGeoSiteCache() immediately allows GC to
+	// reclaim obsolete compiled matchers even on rarely-matched rules.
+	if geodata.GeoSiteGeneration() == loadedGen {
+		gs.cached.Store(&cachedGeoSiteMatcher{gen: loadedGen, entry: weak.Make(entry)})
+	}
+	return entry.Matcher, nil
 }
 
 func (gs *GEOSITE) GetRecodeSize() int {
@@ -69,10 +97,16 @@ func NewGEOSITE(country string, adapter string) (*GEOSITE, error) {
 		return nil, err
 	}
 
+	selector, err := geodata.ParseGeoSiteSelector(country)
+	if err != nil {
+		return nil, fmt.Errorf("load GeoSite data error, %w", err)
+	}
+
 	geoSite := &GEOSITE{
-		Base:    Base{},
-		country: country,
-		adapter: adapter,
+		Base:     Base{},
+		country:  country,
+		selector: selector,
+		adapter:  adapter,
 	}
 
 	matcher, err := geoSite.GetDomainMatcher() // test load

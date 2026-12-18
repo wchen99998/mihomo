@@ -113,20 +113,71 @@ func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, err
 	})
 
 	c.connMu.Lock()
+	if err := c.ctx.Err(); err != nil {
+		c.connMu.Unlock()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		c.connMu.Unlock()
+		return nil, err
+	}
 	idx := c.rr % c.numconn
 
 	// do auto expiration && reconnection
 	if c.muxes[idx].session == nil || c.muxes[idx].session.IsClosed() ||
 		(c.config.AutoExpire > 0 && time.Now().After(c.muxes[idx].expiryDate)) {
-		var err error
-		c.muxes[idx].session, err = c.createConn(ctx, dial)
+		dialCtx, dialCancel := context.WithCancel(ctx)
+		stopCancel := context.AfterFunc(c.ctx, dialCancel)
+		sess, err := c.createConn(dialCtx, dial)
+		stopCancel()
+		dialCancel()
 		if err != nil {
 			c.connMu.Unlock()
 			return nil, err
 		}
+		// Explicitly verify neither client nor caller context canceled during
+		// createConn(), since select against a ready buffered chScavenger may
+		// otherwise pick the send branch.
+		if err := c.ctx.Err(); err != nil {
+			_ = sess.Close()
+			c.connMu.Unlock()
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = sess.Close()
+			c.connMu.Unlock()
+			return nil, err
+		}
+		c.muxes[idx].session = sess
 		c.muxes[idx].expiryDate = time.Now().Add(time.Duration(c.config.AutoExpire) * time.Second)
 		if c.config.AutoExpire > 0 { // only when autoexpire set
-			c.chScavenger <- c.muxes[idx]
+			select {
+			case <-c.ctx.Done():
+				_ = c.muxes[idx].session.Close()
+				c.muxes[idx].session = nil
+				c.connMu.Unlock()
+				return nil, c.ctx.Err()
+			case <-ctx.Done():
+				_ = c.muxes[idx].session.Close()
+				c.muxes[idx].session = nil
+				c.connMu.Unlock()
+				return nil, ctx.Err()
+			case c.chScavenger <- c.muxes[idx]:
+			}
+			// Recheck after enqueue in case cancellation raced with the ready
+			// buffered channel send.
+			if err := c.ctx.Err(); err != nil {
+				_ = c.muxes[idx].session.Close()
+				c.muxes[idx].session = nil
+				c.connMu.Unlock()
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				_ = c.muxes[idx].session.Close()
+				c.muxes[idx].session = nil
+				c.connMu.Unlock()
+				return nil, err
+			}
 		}
 
 	}
@@ -134,7 +185,19 @@ func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, err
 	session := c.muxes[idx].session
 	c.connMu.Unlock()
 
-	return session.OpenStream()
+	stream, err := session.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.ctx.Err(); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	return stream, nil
 }
 
 // timedSession is a wrapper for smux.Session with expiry date
@@ -143,10 +206,27 @@ type timedSession struct {
 	expiryDate time.Time
 }
 
-// scavenger goroutine is used to close expired sessions
+// scavenger goroutine is used to close expired sessions.
+// The periodic ticker is armed only while sessionList is non-empty so idle
+// KCPTun clients do not generate background wakeups.
 func scavenger(ctx context.Context, ch chan timedSession, config *Config) {
-	ticker := time.NewTicker(scavengePeriod * time.Second)
-	defer ticker.Stop()
+	scavengerWithPeriod(ctx, ch, config, scavengePeriod*time.Second)
+}
+
+func scavengerWithPeriod(ctx context.Context, ch chan timedSession, config *Config, period time.Duration) {
+	var (
+		ticker  *time.Ticker
+		tickerC <-chan time.Time
+	)
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tickerC = nil
+		}
+	}
+	defer stopTicker()
+
 	var sessionList []timedSession
 	for {
 		select {
@@ -154,20 +234,32 @@ func scavenger(ctx context.Context, ch chan timedSession, config *Config) {
 			sessionList = append(sessionList, timedSession{
 				item.session,
 				item.expiryDate.Add(time.Duration(config.ScavengeTTL) * time.Second)})
-		case <-ticker.C:
+			if ticker == nil {
+				ticker = time.NewTicker(period)
+				tickerC = ticker.C
+			}
+		case <-tickerC:
 			var newList []timedSession
+			now := time.Now()
 			for k := range sessionList {
 				s := sessionList[k]
 				if s.session.IsClosed() {
-					log.Debugln("scavenger: session normally closed: %s", s.session.LocalAddr())
-				} else if time.Now().After(s.expiryDate) {
+					if log.IsDebugEnabled() {
+						log.Debugln("scavenger: session normally closed: %s", s.session.LocalAddr())
+					}
+				} else if now.After(s.expiryDate) {
 					s.session.Close()
-					log.Debugln("scavenger: session closed due to ttl: %s", s.session.LocalAddr())
+					if log.IsDebugEnabled() {
+						log.Debugln("scavenger: session closed due to ttl: %s", s.session.LocalAddr())
+					}
 				} else {
 					newList = append(newList, sessionList[k])
 				}
 			}
 			sessionList = newList
+			if len(sessionList) == 0 {
+				stopTicker()
+			}
 		case <-ctx.Done():
 			return
 		}

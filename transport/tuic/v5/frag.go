@@ -101,7 +101,11 @@ func (d *deFragger) Feed(m *Packet) *Packet {
 	}
 
 	// all fragments received, assemble
-	var data []byte
+	total := 0
+	for _, frag := range bag.frags {
+		total += len(frag.DATA)
+	}
+	data := make([]byte, 0, total)
 	for _, frag := range bag.frags {
 		data = append(data, frag.DATA...)
 	}

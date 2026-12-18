@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -369,18 +368,24 @@ func hello(w http.ResponseWriter, r *http.Request) {
 }
 
 func traffic(w http.ResponseWriter, r *http.Request) {
-	var wsConn net.Conn
+	var (
+		ws   *wsSession
+		done <-chan struct{}
+	)
 	if r.Header.Get("Upgrade") == "websocket" {
-		var err error
-		wsConn, _, err = wsUpgrade(r, w)
+		c, rw, err := wsUpgrade(r, w)
 		if err != nil {
 			return
 		}
+		ws = newWSSession(c, rw)
+		defer func() { _ = ws.Close() }()
+		done = ws.Done()
 	}
 
-	if wsConn == nil {
+	if ws == nil {
 		w.Header().Set("Content-Type", "application/json")
 		render.Status(r, http.StatusOK)
+		done = r.Context().Done()
 	}
 
 	tick := time.NewTicker(time.Second)
@@ -388,7 +393,12 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 	t := statistic.DefaultManager
 	buf := &bytes.Buffer{}
 	var err error
-	for range tick.C {
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
 		buf.Reset()
 		up, down := t.Now()
 		upTotal, downTotal := t.Total()
@@ -401,11 +411,11 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		if wsConn == nil {
+		if ws == nil {
 			_, err = w.Write(buf.Bytes())
 			w.(http.Flusher).Flush()
 		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
+			err = ws.WriteText(buf.Bytes())
 		}
 
 		if err != nil {
@@ -415,18 +425,24 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 }
 
 func memory(w http.ResponseWriter, r *http.Request) {
-	var wsConn net.Conn
+	var (
+		ws   *wsSession
+		done <-chan struct{}
+	)
 	if r.Header.Get("Upgrade") == "websocket" {
-		var err error
-		wsConn, _, err = wsUpgrade(r, w)
+		c, rw, err := wsUpgrade(r, w)
 		if err != nil {
 			return
 		}
+		ws = newWSSession(c, rw)
+		defer func() { _ = ws.Close() }()
+		done = ws.Done()
 	}
 
-	if wsConn == nil {
+	if ws == nil {
 		w.Header().Set("Content-Type", "application/json")
 		render.Status(r, http.StatusOK)
+		done = r.Context().Done()
 	}
 
 	tick := time.NewTicker(time.Second)
@@ -435,7 +451,12 @@ func memory(w http.ResponseWriter, r *http.Request) {
 	buf := &bytes.Buffer{}
 	var err error
 	first := true
-	for range tick.C {
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
 		buf.Reset()
 
 		inuse := t.Memory()
@@ -451,11 +472,11 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			break
 		}
-		if wsConn == nil {
+		if ws == nil {
 			_, err = w.Write(buf.Bytes())
 			w.(http.Flusher).Flush()
 		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
+			err = ws.WriteText(buf.Bytes())
 		}
 
 		if err != nil {
@@ -498,18 +519,24 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var wsConn net.Conn
+	var (
+		ws   *wsSession
+		done <-chan struct{}
+	)
 	if r.Header.Get("Upgrade") == "websocket" {
-		var err error
-		wsConn, _, err = wsUpgrade(r, w)
+		c, rw, err := wsUpgrade(r, w)
 		if err != nil {
 			return
 		}
+		ws = newWSSession(c, rw)
+		defer func() { _ = ws.Close() }()
+		done = ws.Done()
 	}
 
-	if wsConn == nil {
+	if ws == nil {
 		w.Header().Set("Content-Type", "application/json")
 		render.Status(r, http.StatusOK)
+		done = r.Context().Done()
 	}
 
 	ch := make(chan log.Event, 1024)
@@ -527,7 +554,19 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 
-	for logM := range ch {
+	for {
+		var (
+			logM log.Event
+			ok   bool
+		)
+		select {
+		case <-done:
+			return
+		case logM, ok = <-ch:
+			if !ok {
+				return
+			}
+		}
 		if logM.LogLevel < level {
 			continue
 		}
@@ -556,11 +595,11 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var err error
-		if wsConn == nil {
+		if ws == nil {
 			_, err = w.Write(buf.Bytes())
 			w.(http.Flusher).Flush()
 		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
+			err = ws.WriteText(buf.Bytes())
 		}
 
 		if err != nil {

@@ -51,13 +51,18 @@ func (d *defragger) Feed(m udpMessage) *udpMessage {
 		d.count++
 		if int(d.count) == len(d.frags) {
 			// all fragments received, assemble
-			var data []byte
+			total := 0
+			for _, frag := range d.frags {
+				total += len(frag.Data)
+			}
+			data := make([]byte, 0, total)
 			for _, frag := range d.frags {
 				data = append(data, frag.Data...)
 			}
 			m.Data = data
 			m.FragID = 0
 			m.FragCount = 1
+			d.frags = nil
 			return &m
 		}
 	}

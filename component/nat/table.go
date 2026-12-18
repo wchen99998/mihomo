@@ -3,6 +3,7 @@ package nat
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/xsync"
 	C "github.com/metacubex/mihomo/constant"
@@ -12,10 +13,25 @@ type Table struct {
 	mapping xsync.Map[string, *entry]
 }
 
+type localState struct {
+	localUDPConnMap xsync.Map[string, *net.UDPConn]
+	localLockMap    xsync.Map[string, *sync.Cond]
+}
+
 type entry struct {
-	PacketSender    C.PacketSender
-	LocalUDPConnMap xsync.Map[string, *net.UDPConn]
-	LocalLockMap    xsync.Map[string, *sync.Cond]
+	PacketSender C.PacketSender
+	local        atomic.Pointer[localState]
+}
+
+func (e *entry) getOrCreateLocal() *localState {
+	if l := e.local.Load(); l != nil {
+		return l
+	}
+	nl := &localState{}
+	if e.local.CompareAndSwap(nil, nl) {
+		return nl
+	}
+	return e.local.Load()
 }
 
 func (t *Table) GetOrCreate(key string, maker func() C.PacketSender) (C.PacketSender, bool) {
@@ -36,7 +52,11 @@ func (t *Table) GetForLocalConn(lAddr, rAddr string) *net.UDPConn {
 	if !exist {
 		return nil
 	}
-	item, exist := entry.LocalUDPConnMap.Load(rAddr)
+	local := entry.local.Load()
+	if local == nil {
+		return nil
+	}
+	item, exist := local.localUDPConnMap.Load(rAddr)
 	if !exist {
 		return nil
 	}
@@ -48,7 +68,7 @@ func (t *Table) AddForLocalConn(lAddr, rAddr string, conn *net.UDPConn) bool {
 	if !exist {
 		return false
 	}
-	entry.LocalUDPConnMap.Store(rAddr, conn)
+	entry.getOrCreateLocal().localUDPConnMap.Store(rAddr, conn)
 	return true
 }
 
@@ -57,7 +77,11 @@ func (t *Table) RangeForLocalConn(lAddr string, f func(key string, value *net.UD
 	if !exist {
 		return
 	}
-	entry.LocalUDPConnMap.Range(f)
+	local := entry.local.Load()
+	if local == nil {
+		return
+	}
+	local.localUDPConnMap.Range(f)
 }
 
 func (t *Table) GetOrCreateLockForLocalConn(lAddr, key string) (*sync.Cond, bool) {
@@ -65,7 +89,7 @@ func (t *Table) GetOrCreateLockForLocalConn(lAddr, key string) (*sync.Cond, bool
 	if !loaded {
 		return nil, false
 	}
-	item, loaded := entry.LocalLockMap.LoadOrStoreFn(key, makeLock)
+	item, loaded := entry.getOrCreateLocal().localLockMap.LoadOrStoreFn(key, makeLock)
 	return item, loaded
 }
 
@@ -74,7 +98,11 @@ func (t *Table) DeleteForLocalConn(lAddr, key string) {
 	if !loaded {
 		return
 	}
-	entry.LocalUDPConnMap.Delete(key)
+	local := entry.local.Load()
+	if local == nil {
+		return
+	}
+	local.localUDPConnMap.Delete(key)
 }
 
 func (t *Table) DeleteLockForLocalConn(lAddr, key string) {
@@ -82,7 +110,11 @@ func (t *Table) DeleteLockForLocalConn(lAddr, key string) {
 	if !loaded {
 		return
 	}
-	entry.LocalLockMap.Delete(key)
+	local := entry.local.Load()
+	if local == nil {
+		return
+	}
+	local.localLockMap.Delete(key)
 }
 
 func (t *Table) getEntry(key string) (*entry, bool) {

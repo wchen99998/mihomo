@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
+	"math"
 	"net"
 	"sync/atomic"
 	"time"
@@ -71,23 +73,29 @@ func (c *Client) createOutboundTLSConnection(ctx context.Context) (net.Conn, err
 		return nil, err
 	}
 
-	b := buf.NewPacket()
-	defer b.Release()
-
-	b.Write(c.passwordSha256)
-	var paddingLen int
-	if pad := c.padding.Load().GenerateRecordPayloadSizes(0); len(pad) > 0 {
-		paddingLen = pad[0]
-	}
-	binary.BigEndian.PutUint16(b.Extend(2), uint16(paddingLen))
-	if paddingLen > 0 {
-		b.WriteZeroN(paddingLen)
-	}
-
 	tlsConn, err := vmess.StreamTLSConn(ctx, conn, c.tlsConfig)
 	if err != nil {
 		conn.Close()
 		return nil, err
+	}
+
+	var paddingLen int
+	if pad := c.padding.Load().GenerateRecordPayloadSizes(0); len(pad) > 0 {
+		paddingLen = pad[0]
+	}
+	if paddingLen < 0 {
+		paddingLen = 0
+	} else if paddingLen > math.MaxUint16 {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("anytls invalid handshake padding length: %d", paddingLen)
+	}
+	b := buf.NewSize(len(c.passwordSha256) + 2 + paddingLen)
+	defer b.Release()
+
+	b.Write(c.passwordSha256)
+	binary.BigEndian.PutUint16(b.Extend(2), uint16(paddingLen))
+	if paddingLen > 0 {
+		b.WriteZeroN(paddingLen)
 	}
 
 	_, err = b.WriteTo(tlsConn)

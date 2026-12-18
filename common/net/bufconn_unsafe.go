@@ -1,13 +1,14 @@
 package net
 
 import (
+	"bufio"
 	"io"
 	"math/bits"
 	"unsafe"
 )
 
 // bufioReader copy from stdlib bufio/bufio.go
-// This structure has remained unchanged from go1.5 to go1.26.
+// This structure has remained unchanged from go1.5 to go1.27.
 type bufioReader struct {
 	buf          []byte
 	rd           io.Reader // reader provided by the client
@@ -15,6 +16,13 @@ type bufioReader struct {
 	err          error
 	lastByte     int // last byte read for UnreadByte; -1 means invalid
 	lastRuneSize int // size of last rune read for UnreadRune; -1 means invalid
+}
+
+func readerHasPendingErr(r *bufio.Reader) bool {
+	if r == nil {
+		return false
+	}
+	return (*bufioReader)(unsafe.Pointer(r)).err != nil
 }
 
 func newReadBuffer(size int) []byte {
@@ -25,10 +33,8 @@ func newReadBuffer(size int) []byte {
 	return make([]byte, int(newSize))
 }
 
-// Grow increases the read buffer to at least size while preserving buffered data.
-// The capacity grows geometrically to avoid repeated allocations for small increments.
-func (c *BufferedConn) Grow(size int) {
-	b := (*bufioReader)(unsafe.Pointer(c.r))
+func growReaderLocked(r *bufio.Reader, size int) {
+	b := (*bufioReader)(unsafe.Pointer(r))
 	if size <= len(b.buf) {
 		return
 	}
@@ -40,11 +46,22 @@ func (c *BufferedConn) Grow(size int) {
 	b.w = buffered
 }
 
+// Grow increases the read buffer to at least size while preserving buffered data.
+// The capacity grows geometrically to avoid repeated allocations for small increments.
+func (c *BufferedConn) Grow(size int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	growReaderLocked(c.ensureReaderLocked(), size)
+}
+
 func (c *BufferedConn) AppendData(buf []byte) (ok bool) {
-	b := (*bufioReader)(unsafe.Pointer(c.r))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.ensureReaderLocked()
+	b := (*bufioReader)(unsafe.Pointer(r))
 	needed := b.w - b.r + len(buf)
 	if needed > len(b.buf) {
-		c.Grow(needed)
+		growReaderLocked(r, needed)
 	}
 	pos := len(b.buf) - b.w - len(buf)
 	if pos >= -b.r { // len(b.buf)-(b.w - b.r) >= len(buf)
@@ -67,7 +84,9 @@ func (c *BufferedConn) PrependData(buf []byte) {
 		return
 	}
 
-	b := (*bufioReader)(unsafe.Pointer(c.r))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := (*bufioReader)(unsafe.Pointer(c.ensureReaderLocked()))
 	if len(buf) <= b.r {
 		// Reuse the consumed space before the unread data without moving it.
 		b.r -= len(buf)

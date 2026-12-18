@@ -40,6 +40,7 @@ var InterfaceName = "Meta"
 var EnforceBindInterface = false
 
 type Listener struct {
+	closeMu sync.Mutex
 	closed  bool
 	options LC.Tun
 	handler *ListenerHandler
@@ -365,13 +366,26 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
+			l.closeMu.Lock()
+			if l.closed {
+				l.closeMu.Unlock()
+				return
+			}
+			var ifName string
 			if defaultInterface != nil {
-				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
+				ifName = defaultInterface.Name
+				log.Warnln("[TUN] default interface changed by monitor, => %s", ifName)
 			} else {
 				log.Errorln("[TUN] default interface lost by monitor")
 			}
 			iface.FlushCache()
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
+			if ifName != "" {
+				iface.NotifyNetworkChange(ifName, "tun-default-interface-changed")
+			} else {
+				iface.NotifyNetworkChange("", "tun-default-interface-lost")
+			}
+			l.closeMu.Unlock()
 		})
 		err = defaultInterfaceMonitor.Start()
 		if err != nil {
@@ -676,7 +690,9 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 }
 
 func (l *Listener) Close() error {
+	l.closeMu.Lock()
 	l.closed = true
+	l.closeMu.Unlock()
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)
@@ -684,7 +700,7 @@ func (l *Listener) Close() error {
 	if l.cDialerInterfaceFinder != nil {
 		dialer.DefaultInterfaceFinder.CompareAndSwap(l.cDialerInterfaceFinder, nil)
 	}
-	return common.Close(
+	err := common.Close(
 		l.ruleUpdateCallbackCloser,
 		l.tunStack,
 		l.tunIf,
@@ -693,6 +709,10 @@ func (l *Listener) Close() error {
 		l.networkUpdateMonitor,
 		l.packageManager,
 	)
+	if l.defaultInterfaceMonitor != nil {
+		iface.NotifyNetworkChange("", "tun-closed")
+	}
+	return err
 }
 
 func (l *Listener) Config() LC.Tun {

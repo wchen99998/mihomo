@@ -53,8 +53,9 @@ type BrutalOptions struct {
 
 type ListenerHandler struct {
 	ListenerConfig
-	handlerId  uuid.UUID
-	muxService *mux.Service
+	handlerId    uuid.UUID
+	handlerIdStr string
+	muxService   *mux.Service
 }
 
 func UpstreamMetadata(metadata M.Metadata) M.Metadata {
@@ -75,6 +76,7 @@ func ConvertMetadata(metadata *C.Metadata) M.Metadata {
 func NewListenerHandler(lc ListenerConfig) (h *ListenerHandler, err error) {
 	h = &ListenerHandler{ListenerConfig: lc}
 	h.handlerId = utils.NewUUIDV4()
+	h.handlerIdStr = h.handlerId.String()
 	h.muxService, err = mux.NewService(mux.ServiceOptions{
 		NewStreamContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return ctx
@@ -170,6 +172,19 @@ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.
 	if isReadWaiter {
 		readWaiter.InitializeReadWaiter(rwOptions)
 	}
+	baseRAddr := metadata.Source.UDPAddr()
+	rAddr := N.NewCustomAddr(h.Type.String(), connID, baseRAddr) // for tunnel's handleUDPConn
+	lAddr := conn.LocalAddr()
+	if inAddr := getInAddr(ctx); inAddr != nil {
+		lAddr = inAddr
+	}
+	var rawSrcAddr net.Addr
+	if metadata.Source.IsIP() && metadata.Source.Fqdn == "" {
+		rawSrcAddr = metadata.Source.Unwrap().UDPAddr()
+	}
+	srcIP, srcPort := parseSrcSocksaddr(metadata.Source)
+	inIP, inPort := parseInAddr(lAddr)
+	ctxAdditions := getAdditions(ctx)
 	for {
 		var (
 			buff *buf.Buffer
@@ -195,15 +210,11 @@ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.
 		cPacket := &packet{
 			writer: &writer,
 			mutex:  &mutex,
-			rAddr:  metadata.Source.UDPAddr(),
-			lAddr:  conn.LocalAddr(),
+			rAddr:  rAddr,
+			lAddr:  lAddr,
 			buff:   buff,
 		}
-		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
-		if lAddr := getInAddr(ctx); lAddr != nil {
-			cPacket.lAddr = lAddr
-		}
-		h.handlePacket(ctx, cPacket, metadata.Source, dest)
+		h.handlePacketPrecomputed(cPacket, rawSrcAddr, srcIP, srcPort, inIP, inPort, dest, ctxAdditions)
 	}
 	return nil
 }
@@ -212,41 +223,116 @@ type localAddr interface {
 	LocalAddr() net.Addr
 }
 
-func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buffer *buf.Buffer, metadata M.Metadata, init func(natConn network.PacketConn) network.PacketWriter) {
-	writer := bufio.NewNetPacketWriter(init(nil))
-	mutex := sync.Mutex{}
-	cPacket := &packet{
-		writer: &writer,
-		mutex:  &mutex,
-		rAddr:  metadata.Source.UDPAddr(),
-		buff:   buffer,
-	}
-	if h.Type != C.TUN { // make the handler-related SNAT key for not TUN listener
-		connID := fmt.Sprintf("%s:%s", h.handlerId, key)
-		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
-	}
-	if conn, ok := common.Cast[localAddr](writer); ok { // tun does not have real inAddr
-		cPacket.lAddr = conn.LocalAddr()
-	}
-	h.handlePacket(ctx, cPacket, metadata.Source, metadata.Destination)
+type singlePacket struct {
+	packet packet
+	writer network.NetPacketWriter
+	mutex  sync.Mutex
 }
 
-func (h *ListenerHandler) handlePacket(ctx context.Context, cPacket *packet, source M.Socksaddr, destination M.Socksaddr) {
-	cMetadata := &C.Metadata{
-		NetWork: C.UDP,
-		Type:    h.Type,
+func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buffer *buf.Buffer, metadata M.Metadata, init func(natConn network.PacketConn) network.PacketWriter) {
+	sp := &singlePacket{
+		writer: bufio.NewNetPacketWriter(init(nil)),
 	}
-	if source.IsIP() && source.Fqdn == "" {
-		cMetadata.RawSrcAddr = source.Unwrap().UDPAddr()
+	cPacket := &sp.packet
+	cPacket.writer = &sp.writer
+	cPacket.mutex = &sp.mutex
+	cPacket.buff = buffer
+	var rawSrcAddr net.Addr
+	if metadata.Source.IsIP() && metadata.Source.Fqdn == "" {
+		rawSrcAddr = metadata.Source.Unwrap().UDPAddr()
+		cPacket.rAddr = rawSrcAddr
+	} else {
+		cPacket.rAddr = metadata.Source.UDPAddr()
+	}
+	if h.Type != C.TUN { // make the handler-related SNAT key for not TUN listener
+		connID := h.handlerIdStr
+		if connID == "" {
+			connID = h.handlerId.String()
+		}
+		connID = fmt.Sprintf("%s:%s", connID, key)
+		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
+	}
+	if conn, ok := common.Cast[localAddr](sp.writer); ok { // tun does not have real inAddr
+		cPacket.lAddr = conn.LocalAddr()
+	}
+	srcIP, srcPort := parseSrcSocksaddr(metadata.Source)
+	inIP, inPort := parseInAddr(cPacket.lAddr)
+	h.handlePacketPrecomputed(cPacket, rawSrcAddr, srcIP, srcPort, inIP, inPort, metadata.Destination, getAdditions(ctx))
+}
+
+func (h *ListenerHandler) handlePacketPrecomputed(cPacket *packet, rawSrcAddr net.Addr, srcIP netip.Addr, srcPort uint16, inIP netip.Addr, inPort uint16, destination M.Socksaddr, ctxAdditions []inbound.Addition) {
+	cMetadata := &C.Metadata{
+		NetWork:    C.UDP,
+		Type:       h.Type,
+		SrcIP:      srcIP,
+		SrcPort:    srcPort,
+		InIP:       inIP,
+		InPort:     inPort,
+		RawSrcAddr: rawSrcAddr,
 	}
 	if destination.IsIP() && destination.Fqdn == "" {
 		cMetadata.RawDstAddr = destination.Unwrap().UDPAddr()
 	}
-	inbound.ApplyAdditions(cMetadata, inbound.WithDstAddr(destination), inbound.WithSrcAddr(source), inbound.WithInAddr(cPacket.InAddr()))
-	inbound.ApplyAdditions(cMetadata, h.Additions...)
-	inbound.ApplyAdditions(cMetadata, getAdditions(ctx)...)
+	if destination.Port != 0 {
+		cMetadata.DstPort = destination.Port
+		if destination.Addr.IsValid() {
+			cMetadata.DstIP = destination.Addr.Unmap()
+		} else {
+			cMetadata.Host = destination.AddrString()
+		}
+	} else {
+		_ = cMetadata.SetRemoteAddr(destination)
+	}
+	if len(h.Additions) > 0 {
+		inbound.ApplyAdditions(cMetadata, h.Additions...)
+	}
+	if len(ctxAdditions) > 0 {
+		inbound.ApplyAdditions(cMetadata, ctxAdditions...)
+	}
 
 	h.Tunnel.HandleUDPPacket(cPacket, cMetadata)
+}
+
+func parseSrcSocksaddr(source M.Socksaddr) (netip.Addr, uint16) {
+	if source.Port != 0 {
+		if source.Addr.IsValid() {
+			return source.Addr.Unmap(), source.Port
+		}
+		return netip.Addr{}, source.Port
+	}
+	var m C.Metadata
+	if err := m.SetRemoteAddr(source); err == nil {
+		return m.DstIP, m.DstPort
+	}
+	return netip.Addr{}, 0
+}
+
+func parseInAddr(addr net.Addr) (netip.Addr, uint16) {
+	ip, port, _ := parseInAddrOk(addr)
+	return ip, port
+}
+
+func parseInAddrOk(addr net.Addr) (netip.Addr, uint16, bool) {
+	if addr == nil {
+		return netip.Addr{}, 0, false
+	}
+	if rawAddr, ok := addr.(interface{ RawAddr() net.Addr }); ok {
+		if ra := rawAddr.RawAddr(); ra != nil {
+			if ip, port, ok := parseInAddrOk(ra); ok {
+				return ip, port, true
+			}
+		}
+	}
+	if ap, ok := addr.(interface{ AddrPort() netip.AddrPort }); ok {
+		if addrPort := ap.AddrPort(); addrPort.IsValid() && addrPort.Port() != 0 {
+			return addrPort.Addr().Unmap(), addrPort.Port(), true
+		}
+	}
+	var m C.Metadata
+	if err := m.SetRemoteAddr(addr); err == nil {
+		return m.DstIP, m.DstPort, true
+	}
+	return netip.Addr{}, 0, false
 }
 
 func (h *ListenerHandler) NewError(ctx context.Context, err error) {

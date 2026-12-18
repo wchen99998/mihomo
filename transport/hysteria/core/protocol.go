@@ -248,18 +248,17 @@ func (m udpMessage) Size() int {
 }
 
 func (m udpMessage) Pack() []byte {
-	data := make([]byte, 0, m.Size())
-	buffer := bytes.NewBuffer(data)
-	_ = binary.Write(buffer, binary.BigEndian, m.SessionID)
-	_ = binary.Write(buffer, binary.BigEndian, uint16(len(m.Host)))
-	buffer.WriteString(m.Host)
-	_ = binary.Write(buffer, binary.BigEndian, m.Port)
-	_ = binary.Write(buffer, binary.BigEndian, m.MsgID)
-	_ = binary.Write(buffer, binary.BigEndian, m.FragID)
-	_ = binary.Write(buffer, binary.BigEndian, m.FragCount)
-	_ = binary.Write(buffer, binary.BigEndian, uint16(len(m.Data)))
-	buffer.Write(m.Data)
-	return buffer.Bytes()
+	data := make([]byte, m.Size())
+	binary.BigEndian.PutUint32(data[0:4], m.SessionID)
+	binary.BigEndian.PutUint16(data[4:6], uint16(len(m.Host)))
+	off := 6 + copy(data[6:], m.Host)
+	binary.BigEndian.PutUint16(data[off:off+2], m.Port)
+	binary.BigEndian.PutUint16(data[off+2:off+4], m.MsgID)
+	data[off+4] = m.FragID
+	data[off+5] = m.FragCount
+	binary.BigEndian.PutUint16(data[off+6:off+8], uint16(len(m.Data)))
+	copy(data[off+8:], m.Data)
+	return data
 }
 
 func (m *udpMessage) Unpack(data []byte) error {

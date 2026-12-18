@@ -48,17 +48,22 @@ type Conn struct {
 	closer io.Closer
 	httputils.NetAddr
 
-	initOnce sync.Once
-	initErr  error
-	reader   io.ReadCloser
-	remain   int
+	initOnce   sync.Once
+	initErr    error
+	readMutex  sync.Mutex
+	reader     io.ReadCloser
+	byteReader io.ByteReader
+	headerBuf  [6]byte
+	remain     int
 
 	closeMutex sync.Mutex
 	closed     bool
 	onClose    func()
 
 	// deadlines
-	deadline *time.Timer
+	deadlineMu     sync.Mutex
+	deadlineClosed bool
+	deadline       *time.Timer
 }
 
 type Config struct {
@@ -72,6 +77,11 @@ func (g *Conn) initReader() {
 	reader, err := g.initFn(&g.NetAddr)
 	if err != nil {
 		g.initErr = err
+		if errors.Is(err, tlsC.ErrRealityAuthFailed) {
+			g.closeMutex.Lock()
+			g.closer = nil
+			g.closeMutex.Unlock()
+		}
 		if closer, ok := g.writer.(io.Closer); ok {
 			closer.Close()
 		}
@@ -87,6 +97,7 @@ func (g *Conn) initReader() {
 	}
 
 	g.reader = reader
+	g.byteReader = ToByteReader(reader)
 }
 
 func (g *Conn) Init() error {
@@ -98,37 +109,54 @@ func (g *Conn) Read(b []byte) (n int, err error) {
 	if err = g.Init(); err != nil {
 		return
 	}
+	g.readMutex.Lock()
+	defer g.readMutex.Unlock()
 	return g.read(b)
 }
 
 func (g *Conn) read(b []byte) (n int, err error) {
-	if g.remain > 0 {
-		size := g.remain
-		if len(b) < size {
-			size = len(b)
+	for {
+		if g.remain > 0 {
+			size := g.remain
+			if len(b) < size {
+				size = len(b)
+			}
+
+			n, err = g.reader.Read(b[:size])
+			g.remain -= n
+			return
 		}
 
-		n, err = g.reader.Read(b[:size])
-		g.remain -= n
-		return
-	}
-
-	// 0x00 grpclength(uint32) 0x0A uleb128 payload
-	var discard [6]byte
-	_, err = io.ReadFull(g.reader, discard[:])
-	if err != nil {
-		if err == io.ErrUnexpectedEOF {
-			err = io.EOF
+		// 0x00 grpclength(uint32) [0x0A uleb128 payload]
+		_, err = io.ReadFull(g.reader, g.headerBuf[:5])
+		if err != nil {
+			if err == io.ErrUnexpectedEOF {
+				err = io.EOF
+			}
+			return 0, err
 		}
-		return 0, err
-	}
+		if binary.BigEndian.Uint32(g.headerBuf[1:5]) == 0 {
+			continue
+		}
+		_, err = io.ReadFull(g.reader, g.headerBuf[5:6])
+		if err != nil {
+			if err == io.ErrUnexpectedEOF {
+				err = io.EOF
+			}
+			return 0, err
+		}
 
-	protobufPayloadLen, err := ReadUVariant(g.reader)
-	if err != nil {
-		return 0, ErrInvalidLength
+		byteReader := g.byteReader
+		if byteReader == nil {
+			byteReader = ToByteReader(g.reader)
+			g.byteReader = byteReader
+		}
+		protobufPayloadLen, err := binary.ReadUvarint(byteReader)
+		if err != nil {
+			return 0, ErrInvalidLength
+		}
+		g.remain = int(protobufPayloadLen)
 	}
-	g.remain = int(protobufPayloadLen)
-	return g.read(b)
 }
 
 func (g *Conn) Write(b []byte) (n int, err error) {
@@ -194,6 +222,14 @@ func (g *Conn) Close() error {
 	}
 	g.closed = true
 
+	g.deadlineMu.Lock()
+	g.deadlineClosed = true
+	if g.deadline != nil {
+		g.deadline.Stop()
+		g.deadline = nil
+	}
+	g.deadlineMu.Unlock()
+
 	var errorArr []error
 
 	if closer, ok := g.writer.(io.Closer); ok {
@@ -225,6 +261,11 @@ func (g *Conn) SetReadDeadline(t time.Time) error  { return g.SetDeadline(t) }
 func (g *Conn) SetWriteDeadline(t time.Time) error { return g.SetDeadline(t) }
 
 func (g *Conn) SetDeadline(t time.Time) error {
+	g.deadlineMu.Lock()
+	defer g.deadlineMu.Unlock()
+	if g.deadlineClosed {
+		return nil
+	}
 	if t.IsZero() {
 		if g.deadline != nil {
 			g.deadline.Stop()
@@ -275,7 +316,9 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 
 		conn, err := vmess.StreamTLSConn(ctx, pconn, tlsConfig)
 		if err != nil {
-			_ = pconn.Close()
+			if !errors.Is(err, tlsC.ErrRealityAuthFailed) {
+				_ = pconn.Close()
+			}
 			return nil, err
 		}
 
@@ -330,6 +373,10 @@ func ServiceNameToPath(serviceName string) string {
 }
 
 func (t *Transport) Dial() (net.Conn, error) {
+	return t.dial(nil)
+}
+
+func (t *Transport) dial(closer io.Closer) (net.Conn, error) {
 	serviceName := "GunService"
 	if t.cfg.ServiceName != "" {
 		serviceName = t.cfg.ServiceName
@@ -372,6 +419,7 @@ func (t *Transport) Dial() (net.Conn, error) {
 			return response.Body, nil
 		},
 		writer: writer,
+		closer: closer,
 	}
 
 	t.count.Add(1)
@@ -464,12 +512,5 @@ func StreamGunWithConn(conn net.Conn, tlsConfig *vmess.TLSConfig, gunCfg *Config
 	}
 
 	transport := NewTransport(dialFn, tlsConfig, gunCfg)
-	c, err := transport.Dial()
-	if err != nil {
-		return nil, err
-	}
-	if c, ok := c.(*Conn); ok { // The incoming net.Conn should be closed synchronously with the generated gun.Conn
-		c.closer = conn
-	}
-	return c, nil
+	return transport.dial(conn)
 }

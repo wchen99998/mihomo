@@ -41,6 +41,10 @@ type Vless struct {
 	client *vless.Client
 	option *VlessOption
 
+	serverHost    string
+	serverPort    string
+	tlsServerName string
+
 	encryption *encryption.ClientInstance
 
 	// for gun mux
@@ -91,32 +95,32 @@ type VlessOption struct {
 }
 
 type XHTTPOptions struct {
-	Path                        string                 `proxy:"path,omitempty"`
-	Host                        string                 `proxy:"host,omitempty"`
-	Mode                        string                 `proxy:"mode,omitempty"`
-	Headers                     map[string]string      `proxy:"headers,omitempty"`
-	NoGRPCHeader                bool                   `proxy:"no-grpc-header,omitempty"`
-	XPaddingBytes               string                 `proxy:"x-padding-bytes,omitempty"`
-	XPaddingObfsMode            bool                   `proxy:"x-padding-obfs-mode,omitempty"`
-	XPaddingKey                 string                 `proxy:"x-padding-key,omitempty"`
-	XPaddingHeader              string                 `proxy:"x-padding-header,omitempty"`
-	XPaddingPlacement           string                 `proxy:"x-padding-placement,omitempty"`
-	XPaddingMethod              string                 `proxy:"x-padding-method,omitempty"`
-	UplinkHTTPMethod            string                 `proxy:"uplink-http-method,omitempty"`
-	SessionPlacement            string                 `proxy:"session-placement,omitempty"`
-	SessionKey                  string                 `proxy:"session-key,omitempty"`
-	SessionTable                string                 `proxy:"session-table,omitempty"`
-	SessionLength               string                 `proxy:"session-length,omitempty"`
-	SeqPlacement                string                 `proxy:"seq-placement,omitempty"`
-	SeqKey                      string                 `proxy:"seq-key,omitempty"`
-	UplinkDataPlacement         string                 `proxy:"uplink-data-placement,omitempty"`
-	UplinkDataKey               string                 `proxy:"uplink-data-key,omitempty"`
-	UplinkChunkSize             string                 `proxy:"uplink-chunk-size,omitempty"`
-	ScMaxEachPostBytes          string                 `proxy:"sc-max-each-post-bytes,omitempty"`
-	ScMinPostsIntervalMs        string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
-	MaxReceiveBufferPerStream   int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
-	ReuseSettings               *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
-	DownloadSettings            *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
+	Path                      string                 `proxy:"path,omitempty"`
+	Host                      string                 `proxy:"host,omitempty"`
+	Mode                      string                 `proxy:"mode,omitempty"`
+	Headers                   map[string]string      `proxy:"headers,omitempty"`
+	NoGRPCHeader              bool                   `proxy:"no-grpc-header,omitempty"`
+	XPaddingBytes             string                 `proxy:"x-padding-bytes,omitempty"`
+	XPaddingObfsMode          bool                   `proxy:"x-padding-obfs-mode,omitempty"`
+	XPaddingKey               string                 `proxy:"x-padding-key,omitempty"`
+	XPaddingHeader            string                 `proxy:"x-padding-header,omitempty"`
+	XPaddingPlacement         string                 `proxy:"x-padding-placement,omitempty"`
+	XPaddingMethod            string                 `proxy:"x-padding-method,omitempty"`
+	UplinkHTTPMethod          string                 `proxy:"uplink-http-method,omitempty"`
+	SessionPlacement          string                 `proxy:"session-placement,omitempty"`
+	SessionKey                string                 `proxy:"session-key,omitempty"`
+	SessionTable              string                 `proxy:"session-table,omitempty"`
+	SessionLength             string                 `proxy:"session-length,omitempty"`
+	SeqPlacement              string                 `proxy:"seq-placement,omitempty"`
+	SeqKey                    string                 `proxy:"seq-key,omitempty"`
+	UplinkDataPlacement       string                 `proxy:"uplink-data-placement,omitempty"`
+	UplinkDataKey             string                 `proxy:"uplink-data-key,omitempty"`
+	UplinkChunkSize           string                 `proxy:"uplink-chunk-size,omitempty"`
+	ScMaxEachPostBytes        string                 `proxy:"sc-max-each-post-bytes,omitempty"`
+	ScMinPostsIntervalMs      string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
+	MaxReceiveBufferPerStream int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
+	ReuseSettings             *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
+	DownloadSettings          *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
 }
 
 type XHTTPReuseSettings struct {
@@ -157,10 +161,9 @@ type XHTTPDownloadSettings struct {
 func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
 	switch v.option.Network {
 	case "ws":
-		host, port, _ := net.SplitHostPort(v.addr)
 		wsOpts := &vmess.WebsocketConfig{
-			Host:                     host,
-			Port:                     port,
+			Host:                     v.serverHost,
+			Port:                     v.serverPort,
 			Path:                     v.option.WSOpts.Path,
 			MaxEarlyData:             v.option.WSOpts.MaxEarlyData,
 			EarlyDataHeaderName:      v.option.WSOpts.EarlyDataHeaderName,
@@ -177,7 +180,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 			}
 		}
 		if v.option.TLS {
-			serverName := host
+			serverName := v.serverHost
 			if v.option.ServerName != "" {
 				serverName = v.option.ServerName
 			} else if host := wsOpts.Headers.Get("Host"); host != "" {
@@ -232,9 +235,8 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 			return nil, err
 		}
 
-		host, _, _ := net.SplitHostPort(v.addr)
 		httpOpts := &vmess.HTTPConfig{
-			Host:    host,
+			Host:    v.serverHost,
 			Method:  v.option.HTTPOpts.Method,
 			Path:    v.option.HTTPOpts.Path,
 			Headers: v.option.HTTPOpts.Headers,
@@ -282,20 +284,24 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		}
 	}
 	if metadata.NetWork == C.UDP {
-		if v.option.PacketAddr {
-			metadata = &C.Metadata{
-				NetWork: C.UDP,
-				Host:    packetaddr.SeqPacketMagicAddress,
-				DstPort: 443,
-			}
+		if v.option.XUDP {
+			conn, err = v.client.StreamConn(c, xudpDstAddr)
 		} else {
-			metadata = &C.Metadata{ // a clear metadata only contains ip
-				NetWork: C.UDP,
-				DstIP:   metadata.DstIP,
-				DstPort: metadata.DstPort,
+			if v.option.PacketAddr {
+				metadata = &C.Metadata{
+					NetWork: C.UDP,
+					Host:    packetaddr.SeqPacketMagicAddress,
+					DstPort: 443,
+				}
+			} else {
+				metadata = &C.Metadata{ // a clear metadata only contains ip
+					NetWork: C.UDP,
+					DstIP:   metadata.DstIP,
+					DstPort: metadata.DstPort,
+				}
 			}
+			conn, err = v.client.StreamConn(c, parseVlessAddr(metadata, false))
 		}
-		conn, err = v.client.StreamConn(c, parseVlessAddr(metadata, v.option.XUDP))
 	} else {
 		conn, err = v.client.StreamConn(c, parseVlessAddr(metadata, false))
 	}
@@ -307,10 +313,8 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 
 func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
 	if v.option.TLS {
-		host, _, _ := net.SplitHostPort(v.addr)
-
 		tlsOpts := vmess.TLSConfig{
-			Host:              host,
+			Host:              v.tlsServerName,
 			SkipCertVerify:    v.option.SkipCertVerify,
 			NameCertVerify:    v.option.NameCertVerify,
 			FingerPrint:       v.option.Fingerprint,
@@ -327,10 +331,6 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 
 		if isH2 {
 			tlsOpts.NextProtos = []string{"h2"}
-		}
-
-		if v.option.ServerName != "" {
-			tlsOpts.Host = v.option.ServerName
 		}
 
 		return vmess.StreamTLSConn(ctx, conn, &tlsOpts)
@@ -357,12 +357,14 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
 	defer func(c net.Conn) {
-		safeConnClose(c, err)
+		if !errors.Is(err, tlsC.ErrRealityAuthFailed) {
+			safeConnClose(c, err)
+		}
 	}(c)
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	return NewConn(c, v), err
 }
@@ -378,12 +380,14 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
 	defer func(c net.Conn) {
-		safeConnClose(c, err)
+		if !errors.Is(err, tlsC.ErrRealityAuthFailed) {
+			safeConnClose(c, err)
+		}
 	}(c)
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 
 	if v.option.XUDP {
@@ -433,7 +437,15 @@ func (v *Vless) Close() error {
 	return errors.Join(errs...)
 }
 
+var xudpDstAddr = &vless.DstAddr{
+	UDP: true,
+	Mux: true,
+}
+
 func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
+	if metadata.NetWork == C.UDP && xudp {
+		return xudpDstAddr
+	}
 	var addrType byte
 	var addr []byte
 	switch metadata.AddrType() {
@@ -463,13 +475,15 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
 
 func NewVless(option VlessOption) (*Vless, error) {
 	var addons *vless.Addons
-	if len(option.Flow) >= 16 {
-		option.Flow = option.Flow[:16]
-		if option.Flow != vless.XRV {
+	if option.Flow != "" {
+		switch option.Flow {
+		case vless.XRV, vless.XRV + "-udp443":
+			option.Flow = vless.XRV
+			addons = &vless.Addons{
+				Flow: vless.XRV,
+			}
+		default:
 			return nil, fmt.Errorf("unsupported xtls flow type: %s", option.Flow)
-		}
-		addons = &vless.Addons{
-			Flow: option.Flow,
 		}
 	}
 
@@ -491,10 +505,18 @@ func NewVless(option VlessOption) (*Vless, error) {
 		return nil, err
 	}
 
+	portStr := strconv.Itoa(option.Port)
+	addr := net.JoinHostPort(option.Server, portStr)
+	serverHost, serverPort, _ := net.SplitHostPort(addr)
+	tlsServerName := serverHost
+	if option.ServerName != "" {
+		tlsServerName = option.ServerName
+	}
+
 	v := &Vless{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
-			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
+			Addr:         addr,
 			Type:         C.Vless,
 			ProviderName: option.ProviderName,
 			UDP:          option.UDP,
@@ -505,8 +527,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		client: client,
-		option: &option,
+		client:        client,
+		option:        &option,
+		serverHost:    serverHost,
+		serverPort:    serverPort,
+		tlsServerName: tlsServerName,
 	}
 	v.dialer = option.NewDialer(v.DialOptions())
 

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
@@ -42,7 +44,10 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
-var mux sync.Mutex
+var (
+	mux          sync.Mutex
+	shuttingDown bool
+)
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -84,6 +89,9 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
+	if shuttingDown {
+		return
+	}
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -97,7 +105,8 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
-	updateProxies(cfg.Proxies, cfg.Providers)
+	oldProxies, oldProviders := updateProxies(cfg.Proxies, cfg.Providers)
+	retireReplacedProviders(oldProviders, cfg.Providers)
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
@@ -112,6 +121,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
+	// Activate top-level proxies (e.g. Tailscale) BEFORE loading providers so
+	// top-level state-dir ownership is committed before concurrent provider loads.
+	outbound.ActivateProxies(cfg.Proxies, oldProxies)
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
@@ -237,11 +249,9 @@ func updateNTP(c *config.NTP) {
 
 func updateDNS(c *config.DNS, generalIPv6 bool) {
 	if !c.Enable {
-		resolver.DefaultResolver = nil
+		resolver.SetGlobalResolvers(nil, nil, nil)
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
-		resolver.ProxyServerHostResolver = nil
-		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
 		return
 	}
@@ -282,22 +292,23 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 	s := dns.NewService(r, m)
 
-	resolver.DefaultResolver = r
-	resolver.DefaultHostMapper = m
-	resolver.DefaultService = s
-	resolver.UseSystemHosts = c.UseSystemHosts
-
+	var proxyRes, directRes resolver.Resolver
 	if r.ProxyResolver.Invalid() {
-		resolver.ProxyServerHostResolver = r.ProxyResolver
+		proxyRes = r.ProxyResolver
 	} else {
-		resolver.ProxyServerHostResolver = r.Resolver
+		proxyRes = r.Resolver
 	}
 
 	if r.DirectResolver.Invalid() {
-		resolver.DirectHostResolver = r.DirectResolver
+		directRes = r.DirectResolver
 	} else {
-		resolver.DirectHostResolver = r.Resolver
+		directRes = r.Resolver
 	}
+
+	resolver.SetGlobalResolvers(r, proxyRes, directRes)
+	resolver.DefaultHostMapper = m
+	resolver.DefaultService = s
+	resolver.UseSystemHosts = c.UseSystemHosts
 
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
@@ -308,8 +319,30 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 	resolver.DefaultHosts = resolver.NewHosts(tree)
 }
 
-func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
+func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) (map[string]C.Proxy, map[string]P.ProxyProvider) {
+	return tunnel.UpdateProxies(proxies, providers)
+}
+
+func retireReplacedProviders(oldProviders, newProviders map[string]P.ProxyProvider) {
+	if len(oldProviders) == 0 {
+		return
+	}
+	active := make(map[P.ProxyProvider]struct{}, len(newProviders))
+	for _, pd := range newProviders {
+		if pd != nil {
+			active[pd] = struct{}{}
+		}
+	}
+	for _, pd := range oldProviders {
+		if pd == nil {
+			continue
+		}
+		if _, stillActive := active[pd]; !stillActive {
+			if closer, ok := pd.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
@@ -531,6 +564,20 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	mux.Lock()
+	shuttingDown = true
+	tunnel.OnSuspend()
+	// Close all active Tailscale instances (including provider-owned ones)
+	// BEFORE closing providers so providers' Deactivate() cannot unregister
+	// running servers prior to ShutdownTailscale().
+	outbound.ShutdownTailscale()
+	for _, pd := range tunnel.Providers() {
+		if closer, ok := pd.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	mux.Unlock()
+
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

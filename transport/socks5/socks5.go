@@ -413,6 +413,43 @@ func ParseAddr(s string) Addr {
 	return addr
 }
 
+// AppendAddrFromNetAddr appends the SOCKS5 wire encoding of addr to dst and returns the extended slice.
+// Returns nil if addr cannot be serialized.
+func AppendAddrFromNetAddr(dst []byte, addr net.Addr) Addr {
+	var hostip net.IP
+	var port int
+	switch addr := addr.(type) {
+	case *net.UDPAddr:
+		hostip = addr.IP
+		port = addr.Port
+	case *net.TCPAddr:
+		hostip = addr.IP
+		port = addr.Port
+	case nil:
+		return nil
+	}
+
+	if hostip == nil {
+		parsed := ParseAddr(addr.String())
+		if parsed == nil {
+			return nil
+		}
+		return append(dst, parsed...)
+	}
+
+	if ip4 := hostip.To4(); ip4 != nil && ip4.DefaultMask() != nil {
+		dst = append(dst, AtypIPv4, ip4[0], ip4[1], ip4[2], ip4[3], byte(port>>8), byte(port))
+		return dst
+	}
+	if len(hostip) < net.IPv6len {
+		return nil
+	}
+	dst = append(dst, AtypIPv6)
+	dst = append(dst, hostip[:net.IPv6len]...)
+	dst = append(dst, byte(port>>8), byte(port))
+	return dst
+}
+
 // ParseAddrToSocksAddr parse a socks addr from net.addr
 // This is a fast path of ParseAddr(addr.String())
 func ParseAddrToSocksAddr(addr net.Addr) Addr {
@@ -473,7 +510,7 @@ func DecodeUDPPacket(packet []byte) (addr Addr, payload []byte, err error) {
 	}
 
 	// packet[0] and packet[1] are reserved
-	if !bytes.Equal(packet[:2], []byte{0, 0}) {
+	if packet[0] != 0 || packet[1] != 0 {
 		err = errors.New("reserved fields should be zero")
 		return
 	}

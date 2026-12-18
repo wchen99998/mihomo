@@ -3,6 +3,8 @@ package geodata
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
@@ -63,10 +65,43 @@ func Verify(name string) error {
 	}
 }
 
-var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult: true}
-var loadGeoSiteMatcherSF = singleflight.Group[router.DomainMatcher]{StoreResult: true}
+// GeoSiteEntry wraps a compiled DomainMatcher so callers can hold a weak.Pointer
+// to it without pinning obsolete matchers across ClearGeoSiteCache().
+type GeoSiteEntry struct {
+	Matcher router.DomainMatcher
+}
 
-func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
+// loadGeoSiteMatcherListSF deduplicates concurrent in-flight loads of the same
+// raw GeoSite list without pinning decoded []*router.Domain graphs in RAM.
+var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{}
+
+// loadGeoSiteMatcherSF deduplicates concurrent matcher builds without caching errors.
+var loadGeoSiteMatcherSF = singleflight.Group[*GeoSiteEntry]{}
+
+// geoSiteCacheKey avoids string-prefix collisions such as "!" + "!foo" vs "!!foo".
+type geoSiteCacheKey struct {
+	name string
+	not  bool
+}
+
+var (
+	geoSiteCacheMu    sync.RWMutex
+	geoSiteCache      = make(map[geoSiteCacheKey]*GeoSiteEntry)
+	geoSiteGeneration atomic.Uint64
+)
+
+// GeoSiteSelector holds a pre-parsed GeoSite selector (list name, attributes,
+// cache key, and negation flag) so hot-path lookups avoid reparsing strings.
+type GeoSiteSelector struct {
+	raw         string
+	listName    string
+	attrs       *AttributeList
+	matcherName string
+	hasAt       bool
+	not         bool
+}
+
+func ParseGeoSiteSelector(countryCode string) (*GeoSiteSelector, error) {
 	if countryCode == "" {
 		return nil, fmt.Errorf("country code could not be empty")
 	}
@@ -94,63 +129,141 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 	if !attrs.IsEmpty() {
 		matcherName += "@" + attrs.String()
 	}
-	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
-		log.Infoln("Load GeoSite rule: %s", matcherName)
-		domains, err, shared := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
-			geoLoader, err := GetGeoDataLoader(geoLoaderName)
+
+	return &GeoSiteSelector{
+		raw:         countryCode,
+		listName:    listName,
+		attrs:       attrs,
+		matcherName: matcherName,
+		hasAt:       len(parts) > 1,
+		not:         not,
+	}, nil
+}
+
+func GeoSiteGeneration() uint64 {
+	return geoSiteGeneration.Load()
+}
+
+func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
+	sel, err := ParseGeoSiteSelector(countryCode)
+	if err != nil {
+		return nil, err
+	}
+	return LoadGeoSiteMatcherBySelector(sel)
+}
+
+func LoadGeoSiteMatcherBySelector(sel *GeoSiteSelector) (router.DomainMatcher, error) {
+	entry, _, err := LoadGeoSiteEntryBySelector(sel)
+	if err != nil {
+		return nil, err
+	}
+	return entry.Matcher, nil
+}
+
+// LoadGeoSiteEntryBySelector returns the cached *GeoSiteEntry and its generation.
+// Errors are never cached (even when shared across concurrent callers), and
+// ClearGeoSiteCache() releases all strong references so obsolete matchers are GC'd.
+func LoadGeoSiteEntryBySelector(sel *GeoSiteSelector) (*GeoSiteEntry, uint64, error) {
+	if sel == nil || sel.listName == "" || sel.matcherName == "" || sel.attrs == nil {
+		return nil, 0, fmt.Errorf("country code could not be empty")
+	}
+
+	baseKey := geoSiteCacheKey{name: sel.matcherName, not: false}
+	fullKey := geoSiteCacheKey{name: sel.matcherName, not: sel.not}
+
+	geoSiteCacheMu.RLock()
+	gen := geoSiteGeneration.Load()
+	if entry, ok := geoSiteCache[fullKey]; ok {
+		geoSiteCacheMu.RUnlock()
+		return entry, gen, nil
+	}
+	baseEntry := geoSiteCache[baseKey]
+	geoSiteCacheMu.RUnlock()
+
+	if baseEntry == nil {
+		var err error
+		baseEntry, err, _ = loadGeoSiteMatcherSF.Do(sel.matcherName, func() (*GeoSiteEntry, error) {
+			geoSiteCacheMu.RLock()
+			existing := geoSiteCache[baseKey]
+			geoSiteCacheMu.RUnlock()
+			if existing != nil {
+				return existing, nil
+			}
+
+			log.Infoln("Load GeoSite rule: %s", sel.matcherName)
+			domains, err, _ := loadGeoSiteMatcherListSF.Do(sel.listName, func() ([]*router.Domain, error) {
+				geoLoader, err := GetGeoDataLoader(geoLoaderName)
+				if err != nil {
+					return nil, err
+				}
+				return geoLoader.LoadGeoSite(sel.listName)
+			})
 			if err != nil {
 				return nil, err
 			}
-			return geoLoader.LoadGeoSite(listName)
+
+			if sel.attrs.IsEmpty() {
+				if sel.hasAt {
+					log.Warnln("empty attribute list: %s", sel.raw)
+				}
+			} else {
+				filteredDomains := make([]*router.Domain, 0, len(domains))
+				hasAttrMatched := false
+				for _, domain := range domains {
+					if sel.attrs.Match(domain) {
+						hasAttrMatched = true
+						filteredDomains = append(filteredDomains, domain)
+					}
+				}
+				if !hasAttrMatched {
+					log.Warnln("attribute match no rule: geosite: %s", sel.raw)
+				}
+				domains = filteredDomains
+			}
+
+			var matcher router.DomainMatcher
+			if geoSiteMatcher == "mph" {
+				matcher, err = router.NewMphMatcherGroup(domains)
+			} else {
+				matcher, err = router.NewSuccinctMatcherGroup(domains)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &GeoSiteEntry{Matcher: matcher}, nil
 		})
 		if err != nil {
-			if !shared {
-				loadGeoSiteMatcherListSF.Forget(listName) // don't store the error result
-			}
-			return nil, err
+			return nil, 0, err
 		}
-
-		if attrs.IsEmpty() {
-			if strings.Contains(countryCode, "@") {
-				log.Warnln("empty attribute list: %s", countryCode)
-			}
-		} else {
-			filteredDomains := make([]*router.Domain, 0, len(domains))
-			hasAttrMatched := false
-			for _, domain := range domains {
-				if attrs.Match(domain) {
-					hasAttrMatched = true
-					filteredDomains = append(filteredDomains, domain)
-				}
-			}
-			if !hasAttrMatched {
-				log.Warnln("attribute match no rule: geosite: %s", countryCode)
-			}
-			domains = filteredDomains
-		}
-
-		/**
-		linear: linear algorithm
-		matcher, err := router.NewDomainMatcher(domains)
-		mph：minimal perfect hash algorithm
-		*/
-		if geoSiteMatcher == "mph" {
-			return router.NewMphMatcherGroup(domains)
-		} else {
-			return router.NewSuccinctMatcherGroup(domains)
-		}
-	})
-	if err != nil {
-		if !shared {
-			loadGeoSiteMatcherSF.Forget(matcherName) // don't store the error result
-		}
-		return nil, err
-	}
-	if not {
-		matcher = router.NewNotDomainMatcherGroup(matcher)
 	}
 
-	return matcher, nil
+	result := baseEntry
+	if sel.not {
+		result = &GeoSiteEntry{Matcher: router.NewNotDomainMatcherGroup(baseEntry.Matcher)}
+	}
+
+	geoSiteCacheMu.Lock()
+	curGen := geoSiteGeneration.Load()
+	if curGen == gen {
+		if existing, ok := geoSiteCache[baseKey]; ok {
+			baseEntry = existing
+		} else {
+			geoSiteCache[baseKey] = baseEntry
+		}
+		if sel.not {
+			if existingNot, ok := geoSiteCache[fullKey]; ok {
+				result = existingNot
+			} else {
+				result = &GeoSiteEntry{Matcher: router.NewNotDomainMatcherGroup(baseEntry.Matcher)}
+				geoSiteCache[fullKey] = result
+			}
+		} else {
+			result = baseEntry
+		}
+	}
+	geoSiteCacheMu.Unlock()
+
+	return result, gen, nil
 }
 
 var loadGeoIPMatcherSF = singleflight.Group[router.IPMatcher]{StoreResult: true}
@@ -193,8 +306,14 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 }
 
 func ClearGeoSiteCache() {
+	geoSiteCacheMu.Lock()
+	// Reset both singleflight groups while holding geoSiteCacheMu so no new-generation
+	// caller can observe the bumped generation and join an old in-flight build.
+	geoSiteGeneration.Add(1)
+	geoSiteCache = make(map[geoSiteCacheKey]*GeoSiteEntry)
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
+	geoSiteCacheMu.Unlock()
 }
 
 func ClearGeoIPCache() {

@@ -71,13 +71,22 @@ func NewPacketConn(c N.EnhancePacketConn, ciph Cipher) *PacketConn {
 
 // WriteTo encrypts b and write to addr using the embedded PacketConn.
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	buf := pool.Get(maxPacketSize)
+	need := c.Cipher.SaltSize() + len(b) + 64
+	if need > maxPacketSize {
+		need = maxPacketSize
+	}
+	buf := pool.Get(need)
 	defer pool.Put(buf)
-	buf, err := Pack(buf, b, c)
+	packed, err := Pack(buf, b, c)
+	if errors.Is(err, io.ErrShortBuffer) && need < maxPacketSize {
+		bigBuf := pool.Get(maxPacketSize)
+		defer pool.Put(bigBuf)
+		packed, err = Pack(bigBuf, b, c)
+	}
 	if err != nil {
 		return 0, err
 	}
-	_, err = c.EnhancePacketConn.WriteTo(buf, addr)
+	_, err = c.EnhancePacketConn.WriteTo(packed, addr)
 	return len(b), err
 }
 

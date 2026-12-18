@@ -20,6 +20,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		DialerForAPI: opt.DialerForAPI,
 		TunnelForAPI: opt.TunnelForAPI,
 		ProviderName: opt.ProviderName,
+		FromProvider: opt.FromProvider,
 	}
 
 	var (
@@ -255,6 +256,7 @@ type proxyOption struct {
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string
+	FromProvider bool
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -282,5 +284,6 @@ func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
 func WithProviderName(name string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.ProviderName = name
+		opt.FromProvider = true
 	}
 }

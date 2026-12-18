@@ -30,6 +30,12 @@ func (c *cachefileStore) PutByIP(ip netip.Addr, host string) {
 	c.cache.PutByIP(ip, host)
 }
 
+// PutMapping atomically writes ip->host and host->ip (cleaning up any previous mapping for ip)
+// in a single database transaction.
+func (c *cachefileStore) PutMapping(ip netip.Addr, host string, delOld bool) error {
+	return c.cache.PutMapping(ip, host, delOld)
+}
+
 // DelByIP implements store.DelByIP
 func (c *cachefileStore) DelByIP(ip netip.Addr) {
 	c.cache.DelByIP(ip)

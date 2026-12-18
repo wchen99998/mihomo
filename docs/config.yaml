@@ -320,7 +320,7 @@ dns:
     - https://mozilla.cloudflare-dns.com/dns-query#DNS&h3=true # 指定策略组和使用 HTTP/3
     - dhcp://en0 # dns from dhcp
     - quic://dns.adguard.com:784 # DNS over QUIC
-    # - ts://tailscale # 使用指定 Tailscale 出站的 DNS 配置查询
+    # - ts://tailscale # 使用指定 Tailscale 出站的 DNS 配置查询；建议放在 nameserver-policy（如 '+.ts.net': 'ts://tailscale'）避免污染或泄露私有查询
     # - et://easytier # 仅解析 overlay A/PTR；建议放在 nameserver-policy
     # - '8.8.8.8#RULES' # 效果同respect-rules，但仅对该服务器生效
     # - '8.8.8.8#en0' # 兼容指定 DNS 出口网卡
@@ -1364,17 +1364,31 @@ proxies: # socks5
   - name: "tailscale"
     type: tailscale
     # hostname: mihomo # Tailscale 设备名，默认由 tsnet 处理
-    # auth-key: tskey-auth-xxxx # 可选；不填写时首次启动会输出交互式登录 URL
-    # 也可填写不会过期的 OAuth client secret，此时必须配置 advertise-tags；
-    # 生成的 auth key 默认为 ephemeral，可追加参数：tskey-client-xxxx?ephemeral=false&preauthorized=true
+    # auth-key: tskey-auth-xxxx # 可选；也支持 file:./tailscale.key 从文件读取；不填写时首次启动会输出交互式登录 URL
+    # auth-key-file: ./tailscale.key # 可选；从独立文件读取 auth-key，避免将密钥写入 config.yaml
+    # client-secret: tskey-client-xxxx # 可选；OAuth client secret（也支持 file:），必须同时配置 advertise-tags
+    # client-id: xxxx # 可选；Workload Identity Federation Client ID（配合 id-token 或 audience 使用，必须配置 advertise-tags）
+    # id-token: file:./token # 可选；WIF ID Token（与 audience 互斥）
+    # audience: https://example.com # 可选；WIF Audience（与 id-token 互斥）
     # advertise-tags: [tag:mihomo] # 可选；注册时申请的 ACL tags
     # control-url: https://controlplane.tailscale.com # 可选；自定义 Headscale/Tailscale control server
-    # state-dir: ./tailscale # tsnet 状态目录，默认 tailscale
+    # tailnet: example.com # 可选；指定目标 tailnet 标识
+    # state-dir: ./tailscale # tsnet 状态目录；留空时默认按出站名自动隔离目录（兼容已有 ./tailscale 单节点状态）
+    # mem-store: false # 可选；使用内存状态存储（仅 ephemeral: true 时允许；ephemeral 且未设 state-dir 时默认开启）
     # ephemeral: false # 是否作为 ephemeral node 登录，默认 false
+    # force-reauth: false # 可选；启动时强制触发重新认证，默认 false
+    # eager-start: false # 可选；配置提交后立即在后台启动节点而非等待首次请求，默认 false
+    # listen-port: 0 # 可选；固定 WireGuard UDP 监听端口（0 为自动分配；通过 dialer-proxy 时可能受代理限制）
     udp: true # 是否启用 UDP，默认 false
+    # derp-only: false # 可选；禁用直连 UDP，强制经 DERP 中继（适用于仅支持 TCP 的 dialer-proxy）
+    # derp-websocket: false # 可选；启用 DERP-over-WebSocket 回退（适用于阻断 HTTP Upgrade: DERP 的代理/网络）
+    # accept-dns: true # 可选；是否接受 Tailnet DNS / 搜索域（false 时仅保留本地 MagicDNS 记录，不配置上游解析器）
     # accept-routes: true # 是否接受 Tailnet 中发布的 subnet routes
-    # exit-node: 100.64.0.1 # 使用指定 exit node，可填写节点 IP；也支持 auto:any
-    # exit-node-allow-lan-access: true # 使用 exit node 时是否允许访问本地 LAN
+    # shields-up: false # 可选；阻止来自 Tailnet 的入站连接
+    # exit-node: 100.64.0.1 # 使用指定 exit node，可填写节点 IP、MagicDNS 名称、FQDN、StableNodeID 或 auto:any
+    # exit-node-allow-lan-access: true # 使用 exit node 时是否允许访问本地 LAN（注意：userspace netstack 下本地 LAN 分流仍需配合 mihomo 路由规则）
+    # relay-server-port: 0 # 可选；Tailscale Peer Relay 服务端 UDP 端口
+    # relay-server-static-endpoints: [] # 可选；Peer Relay 静态 IP:port 列表
     # 当目标不在 Tailscale 路由内时，连接会直接报错，不会回退到直连；
     # 访问公网需要配置可用的 exit-node，或接受覆盖目标网段的 subnet routes。
     # 一个出站代理的标识。当值不为空时，将使用指定的 proxy 发出 Tailscale 控制面和 DERP/STUN 等连接

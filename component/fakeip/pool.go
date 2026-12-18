@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 
@@ -29,30 +31,41 @@ type store interface {
 
 // Pool is an implementation about fake ip generator without storage
 type Pool struct {
-	gateway netip.Addr
-	first   netip.Addr
-	last    netip.Addr
-	offset  netip.Addr
-	cycle   bool
-	mux     sync.Mutex
-	ipnet   netip.Prefix
-	store   store
+	gateway       netip.Addr
+	first         netip.Addr
+	last          netip.Addr
+	offset        netip.Addr
+	cycle         bool
+	clonedForeign atomic.Bool
+	mux           sync.Mutex
+	ipnet         netip.Prefix
+	store         store
 }
 
 // Lookup return a fake ip with host
 func (p *Pool) Lookup(host string) netip.Addr {
+	if host == "" {
+		return netip.Addr{}
+	}
+
 	p.mux.Lock()
 	defer p.mux.Unlock()
 
 	// RFC4343: DNS Case Insensitive, we SHOULD return result with all cases.
 	host = strings.ToLower(host)
 	if ip, exist := p.store.GetByHost(host); exist {
-		return ip
+		if p.clonedForeign.Load() || p.ipnet.Contains(ip.WithZone("")) {
+			return ip
+		}
+		// Persistent DB entry came from a previous fake-ip-range without offsetKey.
+		// For atomicMappingStore, PutMapping atomically cleans up host's stale reverse
+		// mapping inside the allocation transaction; only delete explicitly otherwise.
+		if _, isAtomic := p.store.(atomicMappingStore); !isAtomic {
+			p.store.DelByIP(ip)
+		}
 	}
 
-	ip := p.get(host)
-	p.store.PutByHost(host, ip)
-	return ip
+	return p.allocate(host)
 }
 
 // LookBack return host with the fake ip
@@ -86,12 +99,29 @@ func (p *Pool) IPNet() netip.Prefix {
 	return p.ipnet
 }
 
+// MayContain reports whether ip could possibly be stored in this pool without
+// acquiring Pool.mux. It handles zoned IPv6 addresses and cross-range clones.
+func (p *Pool) MayContain(ip netip.Addr) bool {
+	if p.clonedForeign.Load() {
+		return true
+	}
+	return p.ipnet.Contains(ip.WithZone(""))
+}
+
 // CloneFrom clone cache from old pool
 func (p *Pool) CloneFrom(o *Pool) {
-	p.mux.Lock()
+	if p == o || o == nil {
+		return
+	}
+	// Lock in canonical pointer order to prevent AB-BA deadlock on reciprocal CloneFrom.
+	if uintptr(unsafe.Pointer(p)) < uintptr(unsafe.Pointer(o)) {
+		p.mux.Lock()
+		o.mux.Lock()
+	} else {
+		o.mux.Lock()
+		p.mux.Lock()
+	}
 	defer p.mux.Unlock()
-
-	o.mux.Lock()
 	defer o.mux.Unlock()
 
 	o.store.CloneTo(p.store)
@@ -99,10 +129,20 @@ func (p *Pool) CloneFrom(o *Pool) {
 	// the allocation state only matches the cloned entries if both pools cover the same range
 	if o.first == p.first && o.last == p.last {
 		p.offset, p.cycle = o.offset, o.cycle
+		if o.clonedForeign.Load() {
+			p.clonedForeign.Store(true)
+		}
+	} else {
+		p.clonedForeign.Store(true)
 	}
 }
 
-func (p *Pool) get(host string) netip.Addr {
+type atomicMappingStore interface {
+	PutMapping(ip netip.Addr, host string, delOld bool) error
+}
+
+func (p *Pool) allocate(host string) netip.Addr {
+	prevOffset, prevCycle := p.offset, p.cycle
 	p.offset = p.offset.Next()
 
 	if !p.offset.Less(p.last) {
@@ -110,24 +150,44 @@ func (p *Pool) get(host string) netip.Addr {
 		p.offset = p.first
 	}
 
+	if ms, ok := p.store.(atomicMappingStore); ok {
+		// Check old mapping inside the single Update tx whenever cycling or when
+		// a previous entry might still exist from a restored persistent DB.
+		if err := ms.PutMapping(p.offset, host, true); err != nil {
+			p.offset, p.cycle = prevOffset, prevCycle
+			return netip.Addr{}
+		}
+		return p.offset
+	}
+
 	if p.cycle || p.store.Exist(p.offset) {
 		p.store.DelByIP(p.offset)
 	}
 
 	p.store.PutByIP(p.offset, host)
+	p.store.PutByHost(host, p.offset)
 	return p.offset
 }
 
-func (p *Pool) FlushFakeIP() error {
+func (p *Pool) flushLocked() error {
 	err := p.store.FlushFakeIP()
 	if err == nil {
 		p.cycle = false
 		p.offset = p.first.Prev()
+		p.clonedForeign.Store(false)
 	}
 	return err
 }
 
+func (p *Pool) FlushFakeIP() error {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+	return p.flushLocked()
+}
+
 func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
 	if s, ok := p.store.(*cachefileStore); ok {
 		s.PutByHost(offsetKey, p.offset)
 		if p.cycle {
@@ -146,10 +206,10 @@ func (p *Pool) restoreState() {
 			if p.ipnet.Contains(offset) {
 				p.offset = offset
 			} else {
-				_ = p.FlushFakeIP()
+				_ = p.flushLocked()
 			}
 		} else if s.Exist(p.first) {
-			_ = p.FlushFakeIP()
+			_ = p.flushLocked()
 		}
 	}
 }

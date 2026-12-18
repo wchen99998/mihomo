@@ -14,34 +14,43 @@ type PacketConn struct {
 }
 
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	err := binary.Write(c.Conn, binary.BigEndian, uint16(len(b)))
+	frame := pool.Get(2 + len(b))
+	defer pool.Put(frame)
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(b)))
+	copy(frame[2:], b)
+	_, err := c.Conn.Write(frame)
 	if err != nil {
 		return 0, err
 	}
-
-	return c.Conn.Write(b)
+	return len(b), nil
 }
 
 func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	var length uint16
-	err := binary.Read(c.Conn, binary.BigEndian, &length)
-	if err != nil {
+	var lengthBuf [2]byte
+	if _, err := io.ReadFull(c.Conn, lengthBuf[:]); err != nil {
 		return 0, nil, err
 	}
-	if len(b) < int(length) {
+	length := int(binary.BigEndian.Uint16(lengthBuf[:]))
+	if len(b) < length {
 		return 0, nil, io.ErrShortBuffer
+	}
+	if length == 0 {
+		return 0, c.rAddr, nil
 	}
 	n, err := io.ReadFull(c.Conn, b[:length])
 	return n, c.rAddr, err
 }
 
 func (c *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
-	var length uint16
-	err = binary.Read(c.Conn, binary.BigEndian, &length)
-	if err != nil {
+	var lengthBuf [2]byte
+	if _, err = io.ReadFull(c.Conn, lengthBuf[:]); err != nil {
 		return
 	}
-	readBuf := pool.Get(int(length))
+	length := int(binary.BigEndian.Uint16(lengthBuf[:]))
+	if length == 0 {
+		return nil, nil, c.rAddr, nil
+	}
+	readBuf := pool.Get(length)
 	put = func() {
 		_ = pool.Put(readBuf)
 	}

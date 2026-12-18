@@ -28,6 +28,10 @@ import (
 
 const RealityMaxShortIDLen = 8
 
+// ErrRealityAuthFailed is returned when REALITY server authentication fails and
+// ownership of the underlying connection has been transferred to the fallback handler.
+var ErrRealityAuthFailed = errors.New("REALITY authentication failed")
+
 type RealityConfig struct {
 	PublicKey *ecdh.PublicKey
 	ShortID   [RealityMaxShortIDLen]byte
@@ -50,23 +54,22 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 
 		uConn := utls.UClient(conn, uConfig, fingerprint)
 		verifier.UConn = uConn
-		err := uConn.BuildHandshakeState()
+		var err error
+		if realityConfig.SupportX25519MLKEM768 {
+			err = uConn.BuildHandshakeState()
+		} else { // X25519MLKEM768 does not work properly with old reality servers
+			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
+		}
 		if err != nil {
 			return nil, err
 		}
 
-		if !realityConfig.SupportX25519MLKEM768 { // for X25519MLKEM768 does not work properly with the old reality server
-			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
-			if err != nil {
-				return nil, err
-			}
-		}
-
 		hello := uConn.HandshakeState.Hello
-		rawSessionID := hello.Raw[39 : 39+32] // the location of session ID
-		for i := range rawSessionID {         // https://github.com/golang/go/issues/5373
-			rawSessionID[i] = 0
+		if len(hello.Raw) < 39+32 {
+			return nil, errors.New("REALITY: invalid ClientHello length")
 		}
+		rawSessionID := hello.Raw[39 : 39+32] // the location of session ID
+		clear(rawSessionID)                   // https://github.com/golang/go/issues/5373
 
 		binary.BigEndian.PutUint64(hello.SessionId, uint64(ntp.Now().Unix()))
 
@@ -120,11 +123,13 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			return nil, err
 		}
 
-		log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
+		if log.IsDebugEnabled() {
+			log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
+		}
 
 		if !verifier.verified {
 			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)
-			return nil, errors.New("REALITY authentication failed")
+			return nil, ErrRealityAuthFailed
 		}
 
 		return uConn, nil
@@ -141,6 +146,7 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	client := http.Client{
+		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return uConn, nil
@@ -172,12 +178,18 @@ type realityVerifier struct {
 }
 
 func (c *realityVerifier) VerifyConnection(state utls.ConnectionState) error {
-	log.Debugln("REALITY localAddr: %v is using X25519MLKEM768 for TLS' communication: %v", c.RemoteAddr(), c.HandshakeState.ServerHello.ServerShare.Group == utls.X25519MLKEM768)
 	certs := state.PeerCertificates
+	if len(certs) == 0 {
+		return errors.New("REALITY: empty peer certificates")
+	}
+	if log.IsDebugEnabled() && c.HandshakeState.ServerHello != nil {
+		log.Debugln("REALITY localAddr: %v is using X25519MLKEM768 for TLS' communication: %v", c.RemoteAddr(), c.HandshakeState.ServerHello.ServerShare.Group == utls.X25519MLKEM768)
+	}
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
 		h := hmac.New(sha512.New, c.authKey)
 		h.Write(pub)
-		if bytes.Equal(h.Sum(nil), certs[0].Signature) {
+		var sum [sha512.Size]byte
+		if bytes.Equal(h.Sum(sum[:0]), certs[0].Signature) {
 			c.verified = true
 			return nil
 		}

@@ -124,6 +124,7 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 	s.sessions[sess.id] = sess
 	s.ipCounts[ip]++
 	s.mu.Unlock()
+	s.notifyReaper()
 	debugf("registered realm=%s session=%s addresses=%d remote=%s", id, sess.id, len(req.Addresses), ip)
 
 	writeJSON(w, http.StatusOK, map[string]any{

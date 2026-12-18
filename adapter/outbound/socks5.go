@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -22,6 +23,7 @@ type Socks5 struct {
 	option         *Socks5Option
 	user           string
 	pass           string
+	socksUser      *socks5.User
 	tls            bool
 	skipCertVerify bool
 	tlsConfig      *tls.Config
@@ -54,14 +56,7 @@ func (ss *Socks5) StreamConnContext(ctx context.Context, c net.Conn, metadata *C
 		}
 	}
 
-	var user *socks5.User
-	if ss.user != "" {
-		user = &socks5.User{
-			Username: ss.user,
-			Password: ss.pass,
-		}
-	}
-	if _, err := ss.clientHandshakeContext(ctx, c, serializesSocksAddr(metadata), socks5.CmdConnect, user); err != nil {
+	if _, err := ss.clientHandshakeContext(ctx, c, serializesSocksAddr(metadata), socks5.CmdConnect, ss.socksUser); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -110,16 +105,8 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		c = cc
 	}
 
-	var user *socks5.User
-	if ss.user != "" {
-		user = &socks5.User{
-			Username: ss.user,
-			Password: ss.pass,
-		}
-	}
-
 	udpAssocateAddr := socks5.AddrFromStdAddrPort(netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
-	bindAddr, err := ss.clientHandshakeContext(ctx, c, udpAssocateAddr, socks5.CmdUDPAssociate, user)
+	bindAddr, err := ss.clientHandshakeContext(ctx, c, udpAssocateAddr, socks5.CmdUDPAssociate, ss.socksUser)
 	if err != nil {
 		err = fmt.Errorf("client hanshake error: %w", err)
 		return
@@ -152,7 +139,13 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		pc.Close()
 	}()
 
-	return NewPacketConn(&socksPacketConn{PacketConn: pc, rAddr: bindUDPAddr, tcpConn: c}, ss), nil
+	nativeDeadline := hasNativeReadDeadline(pc)
+	return NewPacketConn(&socksPacketConn{
+		EnhancePacketConn:  N.NewEnhancePacketConn(pc),
+		rAddr:              bindUDPAddr,
+		tcpConn:            c,
+		nativeReadDeadline: nativeDeadline,
+	}, ss), nil
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -189,6 +182,14 @@ func NewSocks5(option Socks5Option) (*Socks5, error) {
 		}
 	}
 
+	var socksUser *socks5.User
+	if option.UserName != "" {
+		socksUser = &socks5.User{
+			Username: option.UserName,
+			Password: option.Password,
+		}
+	}
+
 	outbound := &Socks5{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
@@ -205,6 +206,7 @@ func NewSocks5(option Socks5Option) (*Socks5, error) {
 		option:         &option,
 		user:           option.UserName,
 		pass:           option.Password,
+		socksUser:      socksUser,
 		tls:            option.TLS,
 		skipCertVerify: option.SkipCertVerify,
 		tlsConfig:      tlsConfig,
@@ -214,17 +216,28 @@ func NewSocks5(option Socks5Option) (*Socks5, error) {
 }
 
 type socksPacketConn struct {
-	net.PacketConn
-	rAddr   net.Addr
-	tcpConn net.Conn
+	N.EnhancePacketConn
+	rAddr              net.Addr
+	tcpConn            net.Conn
+	nativeReadDeadline bool
+}
+
+func (uc *socksPacketConn) NeedAdditionalReadDeadline() bool {
+	return !uc.nativeReadDeadline
 }
 
 func (uc *socksPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
-	packet, err := socks5.EncodeUDPPacket(socks5.ParseAddrToSocksAddr(addr), b)
-	if err != nil {
-		return
+	var addrBuf [socks5.MaxAddrLen]byte
+	dst := socks5.AppendAddrFromNetAddr(addrBuf[:0], addr)
+	if dst == nil {
+		return 0, errors.New("address is invalid")
 	}
-	_, err = uc.PacketConn.WriteTo(packet, uc.rAddr)
+	packet := pool.Get(3 + len(dst) + len(b))
+	defer pool.Put(packet)
+	clear(packet[:3])
+	copy(packet[3:], dst)
+	copy(packet[3+len(dst):], b)
+	_, err = uc.EnhancePacketConn.WriteTo(packet, uc.rAddr)
 	if err != nil {
 		return 0, err
 	}
@@ -232,11 +245,11 @@ func (uc *socksPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 }
 
 func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, _, e := uc.PacketConn.ReadFrom(b)
+	n, _, e := uc.EnhancePacketConn.ReadFrom(b)
 	if e != nil {
 		return 0, nil, e
 	}
-	addr, payload, err := socks5.DecodeUDPPacket(b)
+	addr, payload, err := socks5.DecodeUDPPacket(b[:n])
 	if err != nil {
 		return 0, nil, err
 	}
@@ -246,12 +259,36 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		return 0, nil, errors.New("parse udp addr error")
 	}
 
-	// due to DecodeUDPPacket is mutable, record addr length
-	copy(b, payload)
-	return n - len(addr) - 3, udpAddr, nil
+	n = copy(b, payload)
+	return n, udpAddr, nil
+}
+
+func (uc *socksPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
+	raw, rawPut, _, err := uc.EnhancePacketConn.WaitReadFrom()
+	if err != nil {
+		if rawPut != nil {
+			rawPut()
+		}
+		return nil, nil, nil, err
+	}
+	socksAddr, payload, err := socks5.DecodeUDPPacket(raw)
+	if err != nil {
+		if rawPut != nil {
+			rawPut()
+		}
+		return nil, nil, nil, err
+	}
+	udpAddr := socksAddr.UDPAddr()
+	if udpAddr == nil {
+		if rawPut != nil {
+			rawPut()
+		}
+		return nil, nil, nil, errors.New("parse udp addr error")
+	}
+	return payload, rawPut, udpAddr, nil
 }
 
 func (uc *socksPacketConn) Close() error {
 	uc.tcpConn.Close()
-	return uc.PacketConn.Close()
+	return uc.EnhancePacketConn.Close()
 }

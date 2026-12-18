@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	D "github.com/miekg/dns"
-	"github.com/samber/lo"
 	"golang.org/x/exp/slices"
 )
 
@@ -26,13 +26,44 @@ const (
 const serverFailureCacheTTL uint32 = 5
 
 func minimalTTL(records []D.RR) uint32 {
-	rr := lo.MinBy(records, func(r1 D.RR, r2 D.RR) bool {
-		return r1.Header().Ttl < r2.Header().Ttl
-	})
-	if rr == nil {
+	if len(records) == 0 {
 		return 0
 	}
-	return rr.Header().Ttl
+	minTTL := records[0].Header().Ttl
+	for _, rr := range records[1:] {
+		if ttl := rr.Header().Ttl; ttl < minTTL {
+			minTTL = ttl
+		}
+	}
+	return minTTL
+}
+
+func minimalMsgTTL(msg *D.Msg) uint32 {
+	var minTTL uint32
+	hasRecord := false
+	for _, rr := range msg.Answer {
+		if ttl := rr.Header().Ttl; !hasRecord || ttl < minTTL {
+			minTTL = ttl
+			hasRecord = true
+		}
+	}
+	for _, rr := range msg.Ns {
+		if ttl := rr.Header().Ttl; !hasRecord || ttl < minTTL {
+			minTTL = ttl
+			hasRecord = true
+		}
+	}
+	for _, rr := range msg.Extra {
+		hdr := rr.Header()
+		if hdr.Rrtype == D.TypeOPT {
+			continue
+		}
+		if !hasRecord || hdr.Ttl < minTTL {
+			minTTL = hdr.Ttl
+			hasRecord = true
+		}
+	}
+	return minTTL
 }
 
 func updateTTL(records []D.RR, ttl uint32) {
@@ -41,15 +72,26 @@ func updateTTL(records []D.RR, ttl uint32) {
 	}
 	delta := minimalTTL(records) - ttl
 	for i := range records {
-		records[i].Header().Ttl = lo.Clamp(records[i].Header().Ttl-delta, 1, records[i].Header().Ttl)
+		hdr := records[i].Header()
+		newTTL := hdr.Ttl - delta
+		if newTTL < 1 {
+			newTTL = 1
+		} else if newTTL > hdr.Ttl {
+			newTTL = hdr.Ttl
+		}
+		hdr.Ttl = newTTL
 	}
 }
 
 // getMsgFromCache returns a cached dns message if it exists, otherwise returns nil.
 // the returned msg is a copy of the original msg, so it can be modified without affecting the original msg.
 func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
-	msg, expireTime, hit := c.GetWithExpire(q.String())
-	if msg != nil {
+	return getMsgFromCacheByKey(c, q.String(), true)
+}
+
+func getMsgFromCacheByKey(c dnsCache, key string, copyMsg bool) (*D.Msg, time.Time, bool) {
+	msg, expireTime, hit := c.GetWithExpire(key)
+	if copyMsg && msg != nil {
 		msg = msg.Copy() // never modify the original msg
 	}
 	return msg, expireTime, hit
@@ -58,18 +100,17 @@ func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
 // putMsgToCache puts a dns message into the cache.
 // the msg is copied before being stored in the cache, so it can be modified without affecting the original msg.
 func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
+	putMsgToCacheByKey(c, q.String(), q, msg)
+}
+
+func putMsgToCacheByKey(c dnsCache, key string, q D.Question, msg *D.Msg) {
 	// skip dns cache for acme challenge
 	if q.Qtype == D.TypeTXT && strings.HasPrefix(q.Name, "_acme-challenge.") {
-		log.Debugln("[DNS] dns cache ignored because of acme challenge for: %s", q.Name)
+		if log.IsDebugEnabled() {
+			log.Debugln("[DNS] dns cache ignored because of acme challenge for: %s", q.Name)
+		}
 		return
 	}
-
-	msg = msg.Copy() // never modify the original msg
-
-	// OPT RRs MUST NOT be cached, forwarded, or stored in or loaded from master files.
-	msg.Extra = lo.Filter(msg.Extra, func(rr D.RR, index int) bool {
-		return rr.Header().Rrtype != D.TypeOPT
-	})
 
 	var ttl uint32
 	if msg.Rcode == D.RcodeServerFailure {
@@ -77,13 +118,42 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
 		// If it does so it MUST NOT cache it for longer than five (5) minutes [...]
 		ttl = serverFailureCacheTTL
 	} else {
-		ttl = minimalTTL(lo.Concat(msg.Answer, msg.Ns, msg.Extra))
+		ttl = minimalMsgTTL(msg)
 	}
 	if ttl == 0 {
 		return
 	}
 
-	c.SetWithExpire(q.String(), msg, time.Now().Add(time.Duration(ttl)*time.Second))
+	// OPT RRs MUST NOT be cached, forwarded, or stored in or loaded from master files.
+	// Filter OPT records before deep-copying so CopyTo's shared backing array never retains them.
+	src := msg
+	hasOPT := false
+	nonOPTCount := 0
+	for _, rr := range msg.Extra {
+		if rr.Header().Rrtype == D.TypeOPT {
+			hasOPT = true
+		} else {
+			nonOPTCount++
+		}
+	}
+	if hasOPT {
+		shallow := *msg
+		if nonOPTCount == 0 {
+			shallow.Extra = nil
+		} else {
+			filtered := make([]D.RR, 0, nonOPTCount)
+			for _, rr := range msg.Extra {
+				if rr.Header().Rrtype != D.TypeOPT {
+					filtered = append(filtered, rr)
+				}
+			}
+			shallow.Extra = filtered
+		}
+		src = &shallow
+	}
+
+	cached := src.Copy() // never modify the original msg
+	c.SetWithExpire(key, cached, time.Now().Add(time.Duration(ttl)*time.Second))
 }
 
 func setMsgTTL(msg *D.Msg, ttl uint32) {
@@ -412,29 +482,80 @@ func msgToLogString(msg *D.Msg) string {
 	}
 }
 
+// cloneMsg returns a deep copy of m including mutable EDNS0 option byte slices
+// across every OPT record in Extra (which miekg/dns Msg.Copy shallow-copies).
+func cloneMsg(m *D.Msg) *D.Msg {
+	if m == nil {
+		return nil
+	}
+	cp := m.Copy()
+	for _, rr := range cp.Extra {
+		opt, ok := rr.(*D.OPT)
+		if !ok || len(opt.Option) == 0 {
+			continue
+		}
+		for i, o := range opt.Option {
+			switch v := o.(type) {
+			case *D.EDNS0_SUBNET:
+				dup := *v
+				dup.Address = bytes.Clone(v.Address)
+				opt.Option[i] = &dup
+			case *D.EDNS0_LOCAL:
+				dup := *v
+				dup.Data = bytes.Clone(v.Data)
+				opt.Option[i] = &dup
+			case *D.EDNS0_DAU:
+				dup := *v
+				dup.AlgCode = bytes.Clone(v.AlgCode)
+				opt.Option[i] = &dup
+			case *D.EDNS0_DHU:
+				dup := *v
+				dup.AlgCode = bytes.Clone(v.AlgCode)
+				opt.Option[i] = &dup
+			case *D.EDNS0_N3U:
+				dup := *v
+				dup.AlgCode = bytes.Clone(v.AlgCode)
+				opt.Option[i] = &dup
+			case *D.EDNS0_PADDING:
+				dup := *v
+				dup.Padding = bytes.Clone(v.Padding)
+				opt.Option[i] = &dup
+			}
+		}
+	}
+	return cp
+}
+
 func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.Msg, cache bool, err error) {
+	// Check for rcodeClient before spawning parallel workers to avoid mutating shared m
+	// or racing with worker goroutines on cache/picker close.
+	for _, client := range clients {
+		if _, isRCodeClient := client.(rcodeClient); isRCodeClient {
+			msg, err = client.ExchangeContext(ctx, cloneMsg(m))
+			return msg, false, err
+		}
+	}
+
 	cache = true
 	fast, ctx := picker.WithTimeout[*D.Msg](ctx, resolver.DefaultDNSTimeout)
 	defer fast.Close()
-	domain := msgToDomain(m)
-	_, qTypeStr := msgToQtype(m)
 	for _, client := range clients {
-		if _, isRCodeClient := client.(rcodeClient); isRCodeClient {
-			msg, err = client.ExchangeContext(ctx, m)
-			return msg, false, err
-		}
-		client := client // shadow define client to ensure the value captured by the closure will not be changed in the next loop
+		client := client   // shadow define client to ensure the value captured by the closure will not be changed in the next loop
+		req := cloneMsg(m) // avoid concurrent miekg/dns EDNS OPT mutation across parallel clients
 		fast.Go(func() (*D.Msg, error) {
-			log.Debugln("[DNS] resolve %s %s from %s", domain, qTypeStr, client.Address())
-			m, err := client.ExchangeContext(ctx, m)
+			if log.IsDebugEnabled() {
+				_, qTypeStr := msgToQtype(req)
+				log.Debugln("[DNS] resolve %s %s from %s", msgToDomain(req), qTypeStr, client.Address())
+			}
+			m, err := client.ExchangeContext(ctx, req)
 			if err != nil {
 				return nil, err
-			} else if cache && (m.Rcode == D.RcodeServerFailure || m.Rcode == D.RcodeRefused) {
-				// currently, cache indicates whether this msg was from a RCode client,
-				// so we would ignore RCode errors from RCode clients.
+			} else if m.Rcode == D.RcodeServerFailure || m.Rcode == D.RcodeRefused {
 				return nil, errors.New("server failure: " + D.RcodeToString[m.Rcode])
 			}
-			log.Debugln("[DNS] %s --> %s from %s", domain, msgToLogString(m), client.Address())
+			if log.IsDebugEnabled() {
+				log.Debugln("[DNS] %s --> %s from %s", msgToDomain(req), msgToLogString(m), client.Address())
+			}
 			return m, nil
 		})
 	}

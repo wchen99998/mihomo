@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/textproto"
 	"net/url"
+	"sync"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
@@ -15,7 +16,10 @@ import (
 type httpConn struct {
 	net.Conn
 	cfg        *HTTPConfig
+	readMu     sync.Mutex
 	reader     *bufio.Reader
+	pendingErr error
+	rhandshake bool
 	whandshake bool
 }
 
@@ -28,12 +32,33 @@ type HTTPConfig struct {
 
 // Read implements net.Conn.Read()
 func (hc *httpConn) Read(b []byte) (int, error) {
-	if hc.reader != nil {
-		n, err := hc.reader.Read(b)
-		return n, err
+	hc.readMu.Lock()
+	defer hc.readMu.Unlock()
+
+	if hc.rhandshake {
+		if hc.reader != nil {
+			n, err := hc.reader.Read(b)
+			if hc.reader.Buffered() == 0 {
+				if err == nil {
+					_, hc.pendingErr = hc.reader.Read(nil)
+				}
+				hc.reader = nil
+			}
+			return n, err
+		}
+		if hc.pendingErr != nil {
+			err := hc.pendingErr
+			hc.pendingErr = nil
+			return 0, err
+		}
+		if len(b) == 0 {
+			return 0, nil
+		}
+		return hc.Conn.Read(b)
 	}
 
-	reader := textproto.NewConn(hc.Conn)
+	br := bufio.NewReader(hc.Conn)
+	reader := textproto.NewReader(br)
 	// First line: GET /index.html HTTP/1.0
 	if _, err := reader.ReadLine(); err != nil {
 		return 0, err
@@ -43,8 +68,23 @@ func (hc *httpConn) Read(b []byte) (int, error) {
 		return 0, err
 	}
 
-	hc.reader = reader.R
-	return reader.R.Read(b)
+	hc.rhandshake = true
+	if br.Buffered() > 0 {
+		n, err := br.Read(b)
+		if br.Buffered() > 0 {
+			hc.reader = br
+		} else if err == nil {
+			_, hc.pendingErr = br.Read(nil)
+		}
+		return n, err
+	}
+	if _, pendingErr := br.Read(nil); pendingErr != nil {
+		return 0, pendingErr
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	return hc.Conn.Read(b)
 }
 
 // Write implements io.Writer.

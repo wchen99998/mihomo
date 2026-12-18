@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -36,7 +37,30 @@ var (
 
 	// DefaultDNSTimeout defined the default dns request timeout
 	DefaultDNSTimeout = time.Second * 5
+
+	globalResolverMu sync.RWMutex
 )
+
+// SetGlobalResolvers updates the global resolver references atomically with
+// respect to SnapshotGlobalResolvers readers (such as background Tailscale
+// bootstrap lookups during hot config reload).
+func SetGlobalResolvers(defaultRes, proxyRes, directRes Resolver) {
+	globalResolverMu.Lock()
+	DefaultResolver = defaultRes
+	ProxyServerHostResolver = proxyRes
+	DirectHostResolver = directRes
+	globalResolverMu.Unlock()
+}
+
+// SnapshotGlobalResolvers returns a race-free snapshot of the global resolvers.
+func SnapshotGlobalResolvers() (defaultRes, proxyRes, directRes Resolver) {
+	globalResolverMu.RLock()
+	defaultRes = DefaultResolver
+	proxyRes = ProxyServerHostResolver
+	directRes = DirectHostResolver
+	globalResolverMu.RUnlock()
+	return
+}
 
 var (
 	ErrIPNotFound   = errors.New("couldn't find ip")
@@ -179,6 +203,31 @@ func LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return LookupIPWithResolver(ctx, host, DefaultResolver)
 }
 
+func pickPreferredIP(ips []netip.Addr, preferIPv6 bool) netip.Addr {
+	if len(ips) == 1 {
+		return ips[0]
+	}
+	preferredCount := 0
+	for _, ip := range ips {
+		if !ip.Unmap().Is4() == preferIPv6 {
+			preferredCount++
+		}
+	}
+	if preferredCount == 0 {
+		return ips[randv2.IntN(len(ips))]
+	}
+	target := randv2.IntN(preferredCount)
+	for _, ip := range ips {
+		if !ip.Unmap().Is4() == preferIPv6 {
+			if target == 0 {
+				return ip
+			}
+			target--
+		}
+	}
+	return ips[0]
+}
+
 // ResolveIPWithResolver same as ResolveIP, but with a resolver
 func ResolveIPWithResolver(ctx context.Context, host string, r Resolver) (netip.Addr, error) {
 	ips, err := LookupIPWithResolver(ctx, host, r)
@@ -187,11 +236,7 @@ func ResolveIPWithResolver(ctx context.Context, host string, r Resolver) (netip.
 	} else if len(ips) == 0 {
 		return netip.Addr{}, fmt.Errorf("%w: %s", ErrIPNotFound, host)
 	}
-	ipv4s, ipv6s := SortationAddr(ips)
-	if len(ipv4s) > 0 {
-		return ipv4s[randv2.IntN(len(ipv4s))], nil
-	}
-	return ipv6s[randv2.IntN(len(ipv6s))], nil
+	return pickPreferredIP(ips, false), nil
 }
 
 // ResolveIP with a host, return ip and priority return TypeA
@@ -207,11 +252,7 @@ func ResolveIPPrefer6WithResolver(ctx context.Context, host string, r Resolver) 
 	} else if len(ips) == 0 {
 		return netip.Addr{}, fmt.Errorf("%w: %s", ErrIPNotFound, host)
 	}
-	ipv4s, ipv6s := SortationAddr(ips)
-	if len(ipv6s) > 0 {
-		return ipv6s[randv2.IntN(len(ipv6s))], nil
-	}
-	return ipv4s[randv2.IntN(len(ipv4s))], nil
+	return pickPreferredIP(ips, true), nil
 }
 
 // ResolveIPPrefer6 with a host, return ip and priority return TypeAAAA

@@ -23,8 +23,11 @@ type Client struct {
 
 	sessionCounter atomic.Uint64
 
-	idleSession     *skiplist.SkipList[uint64, *Session]
-	idleSessionLock sync.Mutex
+	idleSession              *skiplist.SkipList[uint64, *Session]
+	idleSessionLock          sync.Mutex
+	idleSessionCheckInterval time.Duration
+	idleTimer                *time.Timer
+	idleTimerGen             uint64
 
 	sessions     map[uint64]*Session
 	sessionsLock sync.Mutex
@@ -53,11 +56,8 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc, _padding *atomic.P
 	if c.idleSessionTimeout <= time.Second*5 {
 		c.idleSessionTimeout = time.Second * 30
 	}
+	c.idleSessionCheckInterval = idleSessionCheckInterval
 	c.die, c.dieCancel = context.WithCancel(ctx)
-	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
-	if !c.disableReuse {
-		util.StartRoutine(c.die, idleSessionCheckInterval, c.idleCleanup)
-	}
 	return c
 }
 
@@ -81,13 +81,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 	if session == nil {
 		return nil, fmt.Errorf("failed to create session: %w", err)
 	}
-	stream, err = session.OpenStream()
-	if err != nil {
-		session.Close()
-		return nil, fmt.Errorf("failed to create stream: %w", err)
-	}
-
-	stream.dieHook = func() {
+	dieHook := func() {
 		// If Session is not closed, put this Stream to pool
 		if !session.IsClosed() {
 			if c.disableReuse {
@@ -101,22 +95,58 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 				session.Close()
 			default:
 				c.idleSessionLock.Lock()
+				if session.IsClosed() || c.die.Err() != nil {
+					c.idleSessionLock.Unlock()
+					session.Close()
+					return
+				}
+				if c.idleSession == nil {
+					c.idleSession = skiplist.NewSkipList[uint64, *Session]()
+				}
 				session.idleSince = time.Now()
 				c.idleSession.Insert(math.MaxUint64-session.seq, session)
+				if c.idleTimer == nil {
+					c.armIdleTimerLocked()
+				}
 				c.idleSessionLock.Unlock()
 			}
 		}
 	}
 
+	stream, err = session.openStreamWithHook(dieHook)
+	if err != nil {
+		session.Close()
+		return nil, fmt.Errorf("failed to create stream: %w", err)
+	}
+
 	return stream, nil
+}
+
+func (c *Client) armIdleTimerLocked() {
+	c.idleTimerGen++
+	gen := c.idleTimerGen
+	c.idleTimer = time.AfterFunc(c.idleSessionCheckInterval, func() {
+		c.idleCleanupTimer(gen)
+	})
+}
+
+func (c *Client) disarmIdleTimerLocked() {
+	c.idleTimerGen++
+	if c.idleTimer != nil {
+		c.idleTimer.Stop()
+		c.idleTimer = nil
+	}
 }
 
 func (c *Client) getIdleSession() (idle *Session) {
 	c.idleSessionLock.Lock()
-	if !c.idleSession.IsEmpty() {
+	if c.idleSession != nil && !c.idleSession.IsEmpty() {
 		it := c.idleSession.Iterate()
 		idle = it.Value()
 		c.idleSession.Remove(it.Key())
+		if c.idleSession.IsEmpty() {
+			c.disarmIdleTimerLocked()
+		}
 	}
 	c.idleSessionLock.Unlock()
 	return
@@ -133,7 +163,12 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	session.dieHook = func() {
 		if !c.disableReuse {
 			c.idleSessionLock.Lock()
-			c.idleSession.Remove(math.MaxUint64 - session.seq)
+			if c.idleSession != nil {
+				c.idleSession.Remove(math.MaxUint64 - session.seq)
+				if c.idleSession.IsEmpty() {
+					c.disarmIdleTimerLocked()
+				}
+			}
 			c.idleSessionLock.Unlock()
 		}
 
@@ -143,6 +178,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	}
 
 	c.sessionsLock.Lock()
+	if c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		_ = underlying.Close()
+		return nil, io.ErrClosedPipe
+	}
 	c.sessions[session.seq] = session
 	c.sessionsLock.Unlock()
 
@@ -152,6 +192,10 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 
 func (c *Client) Close() error {
 	c.dieCancel()
+
+	c.idleSessionLock.Lock()
+	c.disarmIdleTimerLocked()
+	c.idleSessionLock.Unlock()
 
 	c.sessionsLock.Lock()
 	sessionToClose := make([]*Session, 0, len(c.sessions))
@@ -168,6 +212,24 @@ func (c *Client) Close() error {
 	return nil
 }
 
+func (c *Client) idleCleanupTimer(gen uint64) {
+	c.idleSessionLock.Lock()
+	if c.idleTimerGen != gen {
+		c.idleSessionLock.Unlock()
+		return
+	}
+	c.idleTimer = nil
+	c.idleSessionLock.Unlock()
+
+	c.idleCleanup()
+
+	c.idleSessionLock.Lock()
+	if c.idleTimerGen == gen && c.die.Err() == nil && c.idleSession != nil && !c.idleSession.IsEmpty() && c.idleTimer == nil {
+		c.armIdleTimerLocked()
+	}
+	c.idleSessionLock.Unlock()
+}
+
 func (c *Client) idleCleanup() {
 	c.idleCleanupExpTime(time.Now().Add(-c.idleSessionTimeout))
 }
@@ -176,6 +238,11 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 	activeCount := 0
 
 	c.idleSessionLock.Lock()
+	if c.idleSession == nil || c.idleSession.IsEmpty() {
+		c.disarmIdleTimerLocked()
+		c.idleSessionLock.Unlock()
+		return
+	}
 	sessionToClose := make([]*Session, 0, c.idleSession.Len())
 
 	it := c.idleSession.Iterate()
@@ -197,6 +264,9 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 
 		sessionToClose = append(sessionToClose, session)
 		c.idleSession.Remove(key)
+	}
+	if c.idleSession.IsEmpty() {
+		c.disarmIdleTimerLocked()
 	}
 	c.idleSessionLock.Unlock()
 

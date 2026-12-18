@@ -106,6 +106,13 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		})
 	}
 
+	if cfg.Reality != nil && cfg.FingerPrint == "" && cfg.Certificate == "" && cfg.PrivateKey == "" {
+		if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
+			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, cfg.Host, cfg.Reality)
+		}
+		return nil, errors.New("REALITY is based on uTLS, please set a client-fingerprint")
+	}
+
 	tlsConfig, err := cfg.ToStdConfig()
 	if err != nil {
 		return nil, err

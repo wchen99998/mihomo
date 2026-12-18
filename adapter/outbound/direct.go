@@ -14,7 +14,8 @@ import (
 
 type Direct struct {
 	*Base
-	loopBack *loopback.Detector
+	loopBack     *loopback.Detector
+	packetDialer C.Dialer
 }
 
 type DirectOption struct {
@@ -44,7 +45,10 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 	if err := d.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	packetDialer := dialer.NewDialer(d.DialOptions()...)
+	packetDialer := d.packetDialer
+	if packetDialer == nil {
+		packetDialer = dialer.NewDialer(d.DialOptions()...)
+	}
 	pc, err := packetDialer.ListenPacket(ctx, "udp", "", metadata.AddrPort())
 	if err != nil {
 		return nil, err
@@ -82,7 +86,7 @@ func (d *Direct) IsL3Protocol(metadata *C.Metadata) bool {
 }
 
 func NewDirectWithOption(option DirectOption) *Direct {
-	return &Direct{
+	d := &Direct{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
 			Type:         C.Direct,
@@ -96,10 +100,12 @@ func NewDirectWithOption(option DirectOption) *Direct {
 		}),
 		loopBack: loopback.NewDetector(),
 	}
+	d.packetDialer = dialer.NewDialer(d.DialOptions()...)
+	return d
 }
 
 func NewDirect() *Direct {
-	return &Direct{
+	d := &Direct{
 		Base: NewBase(BaseOption{
 			Name:   "DIRECT",
 			Type:   C.Direct,
@@ -108,10 +114,12 @@ func NewDirect() *Direct {
 		}),
 		loopBack: loopback.NewDetector(),
 	}
+	d.packetDialer = dialer.NewDialer(d.DialOptions()...)
+	return d
 }
 
 func NewCompatible() *Direct {
-	return &Direct{
+	d := &Direct{
 		Base: NewBase(BaseOption{
 			Name:   "COMPATIBLE",
 			Type:   C.Compatible,
@@ -120,4 +128,6 @@ func NewCompatible() *Direct {
 		}),
 		loopBack: loopback.NewDetector(),
 	}
+	d.packetDialer = dialer.NewDialer(d.DialOptions()...)
+	return d
 }

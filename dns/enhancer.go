@@ -34,13 +34,13 @@ func (h *ResolverEnhancer) IsExistFakeIP(ip netip.Addr) bool {
 		return false
 	}
 
-	if pool := h.fakeIPPool; pool != nil {
+	if pool := h.fakeIPPool; pool != nil && pool.MayContain(ip) {
 		if pool.Exist(ip) {
 			return true
 		}
 	}
 
-	if pool6 := h.fakeIPPool6; pool6 != nil {
+	if pool6 := h.fakeIPPool6; pool6 != nil && pool6.MayContain(ip) {
 		if pool6.Exist(ip) {
 			return true
 		}
@@ -90,13 +90,13 @@ func (h *ResolverEnhancer) IsFakeBroadcastIP(ip netip.Addr) bool {
 }
 
 func (h *ResolverEnhancer) FindHostByIP(ip netip.Addr) (string, bool) {
-	if pool := h.fakeIPPool; pool != nil {
+	if pool := h.fakeIPPool; pool != nil && pool.MayContain(ip) {
 		if host, existed := pool.LookBack(ip); existed {
 			return host, true
 		}
 	}
 
-	if pool6 := h.fakeIPPool6; pool6 != nil {
+	if pool6 := h.fakeIPPool6; pool6 != nil && pool6.MayContain(ip) {
 		if host, existed := pool6.LookBack(ip); existed {
 			return host, true
 		}

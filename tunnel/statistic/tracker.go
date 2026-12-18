@@ -36,75 +36,73 @@ type TrackerInfo struct {
 type tcpTracker struct {
 	C.Conn `json:"-"`
 	*TrackerInfo
-	manager *Manager
+	id         string
+	manager    *Manager
+	readCount  [1]N.CountFunc
+	writeCount [1]N.CountFunc
 
 	pushToManager bool `json:"-"`
 }
 
 func (tt *tcpTracker) ID() string {
-	return tt.UUID.String()
+	return tt.id
 }
 
 func (tt *tcpTracker) Info() *TrackerInfo {
 	return tt.TrackerInfo
 }
 
-func (tt *tcpTracker) Read(b []byte) (int, error) {
-	n, err := tt.Conn.Read(b)
-	download := int64(n)
+func (tt *tcpTracker) countDownload(download int64) {
+	if download == 0 {
+		return
+	}
 	if tt.pushToManager {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
+}
+
+func (tt *tcpTracker) countUpload(upload int64) {
+	if upload == 0 {
+		return
+	}
+	if tt.pushToManager {
+		tt.manager.PushUploaded(upload)
+	}
+	tt.UploadTotal.Add(upload)
+}
+
+func (tt *tcpTracker) Read(b []byte) (int, error) {
+	n, err := tt.Conn.Read(b)
+	tt.countDownload(int64(n))
 	return n, err
 }
 
 func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	err = tt.Conn.ReadBuffer(buffer)
-	download := int64(buffer.Len())
-	if tt.pushToManager {
-		tt.manager.PushDownloaded(download)
-	}
-	tt.DownloadTotal.Add(download)
+	tt.countDownload(int64(buffer.Len()))
 	return
 }
 
 func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
-	return tt.Conn, []N.CountFunc{func(download int64) {
-		if tt.pushToManager {
-			tt.manager.PushDownloaded(download)
-		}
-		tt.DownloadTotal.Add(download)
-	}}
+	return tt.Conn, tt.readCount[:]
 }
 
 func (tt *tcpTracker) Write(b []byte) (int, error) {
 	n, err := tt.Conn.Write(b)
-	upload := int64(n)
-	if tt.pushToManager {
-		tt.manager.PushUploaded(upload)
-	}
-	tt.UploadTotal.Add(upload)
+	tt.countUpload(int64(n))
 	return n, err
 }
 
 func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 	upload := int64(buffer.Len())
 	err = tt.Conn.WriteBuffer(buffer)
-	if tt.pushToManager {
-		tt.manager.PushUploaded(upload)
-	}
-	tt.UploadTotal.Add(upload)
+	tt.countUpload(upload)
 	return
 }
 
 func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
-	return tt.Conn, []N.CountFunc{func(upload int64) {
-		if tt.pushToManager {
-			tt.manager.PushUploaded(upload)
-		}
-		tt.UploadTotal.Add(upload)
-	}}
+	return tt.Conn, tt.writeCount[:]
 }
 
 func (tt *tcpTracker) Close() error {
@@ -119,11 +117,13 @@ func (tt *tcpTracker) Upstream() any {
 func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *tcpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
+	uid := utils.NewUUIDV4()
 	t := &tcpTracker{
 		Conn:    conn,
+		id:      uid.String(),
 		manager: manager,
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          uid,
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
@@ -134,6 +134,8 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		},
 		pushToManager: pushToManager,
 	}
+	t.readCount[0] = t.countDownload
+	t.writeCount[0] = t.countUpload
 
 	if pushToManager {
 		if uploadTotal > 0 {
@@ -156,13 +158,14 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 type udpTracker struct {
 	C.PacketConn `json:"-"`
 	*TrackerInfo
+	id      string
 	manager *Manager
 
 	pushToManager bool `json:"-"`
 }
 
 func (ut *udpTracker) ID() string {
-	return ut.UUID.String()
+	return ut.id
 }
 
 func (ut *udpTracker) Info() *TrackerInfo {
@@ -171,31 +174,37 @@ func (ut *udpTracker) Info() *TrackerInfo {
 
 func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := ut.PacketConn.ReadFrom(b)
-	download := int64(n)
-	if ut.pushToManager {
-		ut.manager.PushDownloaded(download)
+	if n > 0 {
+		download := int64(n)
+		if ut.pushToManager {
+			ut.manager.PushDownloaded(download)
+		}
+		ut.DownloadTotal.Add(download)
 	}
-	ut.DownloadTotal.Add(download)
 	return n, addr, err
 }
 
 func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	data, put, addr, err = ut.PacketConn.WaitReadFrom()
-	download := int64(len(data))
-	if ut.pushToManager {
-		ut.manager.PushDownloaded(download)
+	if len(data) > 0 {
+		download := int64(len(data))
+		if ut.pushToManager {
+			ut.manager.PushDownloaded(download)
+		}
+		ut.DownloadTotal.Add(download)
 	}
-	ut.DownloadTotal.Add(download)
 	return
 }
 
 func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 	n, err := ut.PacketConn.WriteTo(b, addr)
-	upload := int64(n)
-	if ut.pushToManager {
-		ut.manager.PushUploaded(upload)
+	if n > 0 {
+		upload := int64(n)
+		if ut.pushToManager {
+			ut.manager.PushUploaded(upload)
+		}
+		ut.UploadTotal.Add(upload)
 	}
-	ut.UploadTotal.Add(upload)
 	return n, err
 }
 
@@ -211,11 +220,13 @@ func (ut *udpTracker) Upstream() any {
 func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
+	uid := utils.NewUUIDV4()
 	ut := &udpTracker{
 		PacketConn: conn,
+		id:         uid.String(),
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          uid,
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),

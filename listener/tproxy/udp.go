@@ -3,6 +3,7 @@ package tproxy
 import (
 	"net"
 	"net/netip"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/pool"
@@ -15,7 +16,7 @@ import (
 type UDPListener struct {
 	packetConn net.PacketConn
 	addr       string
-	closed     bool
+	closed     atomic.Bool
 }
 
 // RawAddress implements C.Listener
@@ -30,7 +31,7 @@ func (l *UDPListener) Address() string {
 
 // Close implements C.Listener
 func (l *UDPListener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
 	return l.packetConn.Close()
 }
 
@@ -67,29 +68,31 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 		oob := make([]byte, 1024)
 		for {
 			buf := pool.Get(pool.UDPBufferSize)
-			n, oobn, _, lAddr, err := c.ReadMsgUDPAddrPort(buf, oob)
+			n, oobn, flags, lAddr, err := c.ReadMsgUDPAddrPort(buf, oob)
 			if err != nil {
 				pool.Put(buf)
-				if rl.closed {
+				if rl.closed.Load() {
 					break
 				}
 				continue
 			}
 
-			rAddr, err := getOrigDst(oob[:oobn])
+			rAddr, dscp, err := getOrigDstAndDSCP(oob[:oobn], flags)
 			if err != nil {
 				pool.Put(buf)
 				continue
 			}
 
-			dscp, _ := getDSCP(oob[:oobn])
-			additions := append(slices.Clip(additions), inbound.WithDSCP(dscp)) // don't change outside additions
+			pktAdditions := additions
+			if dscp != 0 {
+				pktAdditions = append(slices.Clip(additions), inbound.WithDSCP(dscp)) // don't change outside additions
+			}
 
 			if rAddr.Addr().Is4() {
 				// try to unmap 4in6 address
 				lAddr = netip.AddrPortFrom(lAddr.Addr().Unmap(), lAddr.Port())
 			}
-			handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, additions...)
+			handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, pktAdditions...)
 		}
 	}()
 
@@ -101,6 +104,7 @@ func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAd
 	pkt := &packet{
 		pc:        pc,
 		lAddr:     lAddr,
+		lUDPAddr:  net.UDPAddrFromAddrPort(lAddr),
 		buf:       buf,
 		tunnel:    tunnel,
 		additions: additions,

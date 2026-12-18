@@ -3,6 +3,7 @@ package xhttp
 import (
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/httputils"
@@ -14,8 +15,13 @@ type Conn struct {
 	onClose func()
 	httputils.NetAddr
 
+	closeOnce sync.Once
+	closeErr  error
+
 	// deadlines
-	deadline *time.Timer
+	deadlineMu sync.Mutex
+	closed     bool
+	deadline   *time.Timer
 }
 
 func (c *Conn) Write(b []byte) (int, error) {
@@ -27,18 +33,39 @@ func (c *Conn) Read(b []byte) (int, error) {
 }
 
 func (c *Conn) Close() error {
-	err := c.writer.Close()
-	err2 := c.reader.Close()
-	if c.onClose != nil {
-		c.onClose()
-	}
-	return errors.Join(err, err2)
+	c.closeOnce.Do(func() {
+		c.deadlineMu.Lock()
+		c.closed = true
+		if c.deadline != nil {
+			c.deadline.Stop()
+			c.deadline = nil
+		}
+		c.deadlineMu.Unlock()
+
+		var err, err2 error
+		if c.writer != nil {
+			err = c.writer.Close()
+		}
+		if c.reader != nil {
+			err2 = c.reader.Close()
+		}
+		if c.onClose != nil {
+			c.onClose()
+		}
+		c.closeErr = errors.Join(err, err2)
+	})
+	return c.closeErr
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
 func (c *Conn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
 
 func (c *Conn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed {
+		return nil
+	}
 	if t.IsZero() {
 		if c.deadline != nil {
 			c.deadline.Stop()

@@ -149,10 +149,10 @@ func (ss *DomainSet) Has(key string) bool {
 	}
 	for i := 0; i < len(key); i++ {
 		if key[i] >= utf8.RuneSelf {
-			// The set is built with rune-wise reversal, which only matches
-			// byte-wise reversal for ASCII. Normalize the same way and
-			// byte-reverse so revLowerAt below observes it unchanged.
-			key = byteReverse(strings.ToLower(utils.Reverse(key)))
+			// The set is built with lowercasing followed by rune-wise reversal, which
+			// only matches byte-wise reversal for ASCII. Normalize in the same order
+			// and byte-reverse so revLowerAt below observes it unchanged.
+			key = byteReverse(utils.Reverse(strings.ToLower(key)))
 			break
 		}
 	}
@@ -163,7 +163,8 @@ func (ss *DomainSet) Has(key string) bool {
 	type wildcardCursor struct {
 		bmIdx, index int
 	}
-	stack := make([]wildcardCursor, 0)
+	var stackBuf [4]wildcardCursor
+	stack := stackBuf[:0]
 	for i := 0; i < len(key); i++ {
 	RESTART:
 		c := revLowerAt(key, i)

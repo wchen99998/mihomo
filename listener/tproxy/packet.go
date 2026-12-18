@@ -15,6 +15,7 @@ import (
 type packet struct {
 	pc        net.PacketConn
 	lAddr     netip.AddrPort
+	lUDPAddr  *net.UDPAddr
 	buf       []byte
 	tunnel    C.Tunnel
 	additions []inbound.Addition
@@ -37,6 +38,9 @@ func (c *packet) WriteBack(b []byte, addr net.Addr) (n int, err error) {
 
 // LocalAddr returns the source IP/Port of UDP Packet
 func (c *packet) LocalAddr() net.Addr {
+	if c.lUDPAddr != nil {
+		return c.lUDPAddr
+	}
 	return net.UDPAddrFromAddrPort(c.lAddr)
 }
 

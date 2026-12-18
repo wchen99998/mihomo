@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -51,6 +52,10 @@ type Resolver struct {
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -75,6 +80,10 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 }
 
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -87,12 +96,21 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
-	var waitIPv6 *time.Timer
-	if r != nil && r.ipv6Timeout > 0 {
-		waitIPv6 = time.NewTimer(r.ipv6Timeout)
-	} else {
-		waitIPv6 = time.NewTimer(100 * time.Millisecond)
+	select {
+	case ipv6s, open := <-ch:
+		if !open && err != nil {
+			return nil, resolver.ErrIPNotFound
+		}
+		ips = append(ips, ipv6s...)
+		return ips, nil
+	default:
 	}
+
+	timeout := 100 * time.Millisecond
+	if r != nil && r.ipv6Timeout > 0 {
+		timeout = r.ipv6Timeout
+	}
+	waitIPv6 := time.NewTimer(timeout)
 	defer waitIPv6.Stop()
 	select {
 	case ipv6s, open := <-ch:
@@ -101,7 +119,9 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 		}
 		ips = append(ips, ipv6s...)
 	case <-waitIPv6.C:
-		// wait ipv6 result
+		if err != nil && len(ips) == 0 {
+			return nil, resolver.ErrIPNotFound
+		}
 	}
 
 	return ips, nil
@@ -153,22 +173,32 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	q := m.Question[0]
+	key := q.String()
 	continueFetch := false
 	defer func() {
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// Snapshot caller's message (including mutable EDNS0 slices) before spawning
+			// async refresh so concurrent reuse/mutation after ExchangeContext returns
+			// cannot race or cache under the wrong key.
+			bgMsg := cloneMsg(m)
+			bgKey := key
+			if len(bgMsg.Question) > 0 {
+				bgKey = bgMsg.Question[0].String()
+			}
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
+				_, _ = r.exchangeWithoutCache(ctx, bgMsg, bgKey) // ignore result, just for putMsgToCache
 			}()
 		}
 	}()
 
-	q := m.Question[0]
-	domain := msgToDomain(m)
-	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	msg, expireTime, hit := getMsgFromCacheByKey(r.cache, key, true)
 	if hit {
-		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		if log.IsDebugEnabled() {
+			log.Debugln("[DNS] cache hit %s --> %s, expire at %s", msgToDomain(m), msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		}
 		now := time.Now()
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
@@ -179,12 +209,16 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		}
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	return r.exchangeWithoutCache(ctx, m, key)
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
-	q := m.Question[0]
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key string) (msg *D.Msg, err error) {
+	if len(m.Question) == 0 {
+		return nil, errors.New("should have one question at least")
+	}
+	req := cloneMsg(m) // isolate from caller mutation during async singleflight/retries
+	q := req.Question[0]
 
 	retryNum := 0
 	retryMax := 3
@@ -202,25 +236,25 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
-				putMsgToCache(r.cache, q, result)
+				putMsgToCacheByKey(r.cache, key, q, result)
 			}
 		}()
 
 		isIPReq := isIPRequest(q)
 		if isIPReq {
 			cache = true
-			return r.ipExchange(ctx, m)
+			return r.ipExchange(ctx, req)
 		}
 
-		if matched := r.matchPolicy(m); len(matched) != 0 {
-			result, cache, err = batchExchange(ctx, matched, m)
+		if matched := r.matchPolicy(req); len(matched) != 0 {
+			result, cache, err = batchExchange(ctx, matched, req)
 			return
 		}
-		result, cache, err = batchExchange(ctx, r.main, m)
+		result, cache, err = batchExchange(ctx, r.main, req)
 		return
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
+	ch := r.group.DoChan(key, fn)
 
 	var result singleflight.Result[*D.Msg]
 
@@ -236,7 +270,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
+					r.group.DoChan(key, fn)
 				}
 			}()
 			return nil, ctx.Err()
@@ -245,13 +279,13 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+		r.group.DoChan(key, fn)
 	}
 
 	if err == nil {
 		msg = ret
 		if shared {
-			msg = msg.Copy()
+			msg = cloneMsg(msg)
 		}
 	}
 
@@ -298,46 +332,50 @@ func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
 
 func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	if matched := r.matchPolicy(m); len(matched) != 0 {
-		res := <-r.asyncExchange(ctx, matched, m)
-		return res.Msg, res.Error
+		msg, _, err = batchExchange(ctx, matched, m)
+		return
 	}
 
 	onlyFallback := r.shouldOnlyQueryFallback(m)
 
 	if onlyFallback {
-		res := <-r.asyncExchange(ctx, r.fallback, m)
-		return res.Msg, res.Error
+		msg, _, err = batchExchange(ctx, r.fallback, m)
+		return
 	}
 
-	msgCh := r.asyncExchange(ctx, r.main, m)
-
 	if r.fallback == nil { // directly return if no fallback servers are available
-		res := <-msgCh
-		msg, err = res.Msg, res.Error
+		msg, _, err = batchExchange(ctx, r.main, m)
 		return
 	}
 
 	var fallbackMsg <-chan *result
-	if !r.fallbackLazyQuery {
+	var mainMsg *D.Msg
+	var mainErr error
+	if r.fallbackLazyQuery {
+		mainMsg, _, mainErr = batchExchange(ctx, r.main, m)
+	} else {
+		msgCh := r.asyncExchange(ctx, r.main, m)
 		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
+		res := <-msgCh
+		mainMsg, mainErr = res.Msg, res.Error
 	}
-	res := <-msgCh
-	if res.Error == nil {
-		if ips := msgToIP(res.Msg); len(ips) != 0 {
+	if mainErr == nil {
+		if ips := msgToIP(mainMsg); len(ips) != 0 {
 			shouldNotFallback := lo.EveryBy(ips, func(ip netip.Addr) bool {
 				return !r.shouldIPFallback(ip)
 			})
 			if shouldNotFallback {
-				msg, err = res.Msg, res.Error // no need to wait for fallback result
+				msg, err = mainMsg, mainErr // no need to wait for fallback result
 				return
 			}
 		}
 	}
 
 	if fallbackMsg == nil {
-		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
+		msg, _, err = batchExchange(ctx, r.fallback, m)
+		return
 	}
-	res = <-fallbackMsg
+	res := <-fallbackMsg
 	msg, err = res.Msg, res.Error
 	return
 }
@@ -356,11 +394,41 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 		}
 	}
 
-	query := &D.Msg{}
-	query.SetQuestion(D.Fqdn(host), dnsType)
+	fqdn := D.Fqdn(host)
+	q := D.Question{Name: fqdn, Qtype: dnsType, Qclass: D.ClassINET}
+	key := q.String()
+	if cached, expireTime, hit := getMsgFromCacheByKey(r.cache, key, false); hit && cached != nil {
+		if log.IsDebugEnabled() {
+			log.Debugln("[DNS] cache hit %s --> %s, expire at %s", strings.TrimRight(fqdn, "."), msgToLogString(cached), expireTime.Format("2006-01-02 15:04:05"))
+		}
+		if expireTime.Before(time.Now()) {
+			go func() {
+				query := &D.Msg{}
+				query.SetQuestion(fqdn, dnsType)
+				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+				defer cancel()
+				_, _ = r.exchangeWithoutCache(ctx, query, key) // ignore result, just for putMsgToCache
+			}()
+		}
+		ips = msgToIP(cached)
+		if len(ips) == 0 {
+			return []netip.Addr{}, resolver.ErrIPNotFound
+		}
+		return ips, nil
+	}
 
-	msg, err := r.ExchangeContext(ctx, query)
+	query := &D.Msg{}
+	query.SetQuestion(fqdn, dnsType)
+
+	msg, err := r.exchangeWithoutCache(ctx, query, key)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+				defer cancel()
+				_, _ = r.exchangeWithoutCache(ctx, query, key) // ignore result, just for putMsgToCache
+			}()
+		}
 		return []netip.Addr{}, err
 	}
 
@@ -388,6 +456,53 @@ func (r *Resolver) Invalid() bool {
 		return false
 	}
 	return len(r.main) > 0
+}
+
+// HasTailscaleClientForHost reports whether resolving host via r could route
+// to a Tailscale DNS client for the named outbound (via policy, main, or fallback).
+func (r *Resolver) HasTailscaleClientForHost(host, name string) bool {
+	if r == nil || name == "" {
+		return false
+	}
+	if host != "" {
+		m := &D.Msg{}
+		m.SetQuestion(D.Fqdn(host), D.TypeA)
+		if matched := r.matchPolicy(m); len(matched) != 0 {
+			for _, c := range matched {
+				if isTailscaleDNSClientFor(c, name) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	for _, c := range r.main {
+		if isTailscaleDNSClientFor(c, name) {
+			return true
+		}
+	}
+	for _, c := range r.fallback {
+		if isTailscaleDNSClientFor(c, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// BootstrapResolverExcludingTailscale returns a resolver safe for Tailscale
+// control/DERP bootstrap lookups for the named outbound (immune to recursion
+// even across detached singleflight contexts).
+func (r *Resolver) BootstrapResolverExcludingTailscale(host, name string) resolver.Resolver {
+	if r == nil || !r.Invalid() {
+		return nil
+	}
+	if !r.HasTailscaleClientForHost(host, name) {
+		return r
+	}
+	if r.defaultResolver != nil && r.defaultResolver.Invalid() && !r.defaultResolver.HasTailscaleClientForHost(host, name) {
+		return r.defaultResolver
+	}
+	return nil
 }
 
 func (r *Resolver) ClearCache() {

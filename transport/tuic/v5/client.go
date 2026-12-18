@@ -2,7 +2,6 @@ package v5
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -38,6 +37,9 @@ type clientImpl struct {
 
 	quicConn  *quic.Conn
 	connMutex sync.Mutex
+	dialing   chan struct{}
+	closeOnce sync.Once
+	closedCh  chan struct{}
 
 	openStreams atomic.Int64
 	closed      atomic.Bool
@@ -60,33 +62,91 @@ func (t *clientImpl) SetLastVisited(last time.Time) {
 	t.lastVisited.Store(last)
 }
 
-func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
+func (t *clientImpl) acquireQuicConn(ctx context.Context) (*quic.Conn, error) {
+	for {
+		t.connMutex.Lock()
+		if t.closed.Load() {
+			t.connMutex.Unlock()
+			return nil, net.ErrClosed
+		}
+		if t.quicConn != nil {
+			openStreams := t.openStreams.Add(1)
+			if openStreams >= t.MaxOpenStreams {
+				t.openStreams.Add(-1)
+				t.connMutex.Unlock()
+				return nil, types.TooManyOpenStreams
+			}
+			qc := t.quicConn
+			t.connMutex.Unlock()
+			return qc, nil
+		}
+		if waitCh := t.dialing; waitCh != nil {
+			closedCh := t.closedCh
+			t.connMutex.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-closedCh:
+				return nil, net.ErrClosed
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		dialCh := make(chan struct{})
+		t.dialing = dialCh
+		t.connMutex.Unlock()
+
+		quicConn, err := t.dialFn(ctx)
+
+		t.connMutex.Lock()
+		t.dialing = nil
+		close(dialCh)
+		if err != nil {
+			t.connMutex.Unlock()
+			return nil, err
+		}
+		if t.closed.Load() {
+			t.connMutex.Unlock()
+			_ = quicConn.CloseWithError(ProtocolError, types.ClientClosed.Error())
+			return nil, net.ErrClosed
+		}
+
+		go func() {
+			_ = t.sendAuthentication(quicConn)
+		}()
+
+		if t.udp && t.UdpRelayMode == types.QUIC {
+			go func() {
+				_ = t.handleUniStream(quicConn)
+			}()
+		}
+		go func() {
+			_ = t.handleMessage(quicConn) // always handleMessage because tuicV5 using datagram to send the Heartbeat
+		}()
+
+		t.quicConn = quicConn
+		t.openStreams.Store(0)
+		openStreams := t.openStreams.Add(1)
+		if openStreams >= t.MaxOpenStreams {
+			t.openStreams.Add(-1)
+			t.connMutex.Unlock()
+			return nil, types.TooManyOpenStreams
+		}
+		t.connMutex.Unlock()
+		return quicConn, nil
+	}
+}
+
+func (t *clientImpl) releaseStream(quicConn *quic.Conn) {
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
-	if t.quicConn != nil {
-		return t.quicConn, nil
+	if t.quicConn != quicConn {
+		return
 	}
-	quicConn, err := t.dialFn(ctx)
-	if err != nil {
-		return nil, err
+	openStreams := t.openStreams.Add(-1)
+	if openStreams == 0 && t.closed.Load() {
+		t.forceCloseLocked(quicConn, types.ClientClosed)
 	}
-
-	go func() {
-		_ = t.sendAuthentication(quicConn)
-	}()
-
-	if t.udp && t.UdpRelayMode == types.QUIC {
-		go func() {
-			_ = t.handleUniStream(quicConn)
-		}()
-	}
-	go func() {
-		_ = t.handleMessage(quicConn) // always handleMessage because tuicV5 using datagram to send the Heartbeat
-	}()
-
-	t.quicConn = quicConn
-	t.openStreams.Store(0)
-	return quicConn, nil
 }
 
 func (t *clientImpl) sendAuthentication(quicConn *quic.Conn) (err error) {
@@ -157,9 +217,11 @@ func (t *clientImpl) handleUniStream(quicConn *quic.Conn) (err error) {
 					assocId = packet.ASSOC_ID
 					if val, ok := t.udpInputMap.Load(assocId); ok {
 						if conn, ok := val.(net.Conn); ok {
-							writer := bufio.NewWriterSize(conn, packet.BytesLen())
-							_ = packet.WriteTo(writer)
-							_ = writer.Flush()
+							buf := pool.GetBuffer()
+							if writeErr := packet.WriteTo(buf); writeErr == nil {
+								_, _ = conn.Write(buf.Bytes())
+							}
+							pool.PutBuffer(buf)
 						}
 					}
 				}
@@ -191,20 +253,17 @@ func (t *clientImpl) handleMessage(quicConn *quic.Conn) (err error) {
 					}
 				}
 			}()
-			reader := bytes.NewBuffer(message)
-			commandHead, err := ReadCommandHead(reader)
-			if err != nil {
+			if len(message) < 2 {
 				return
 			}
-			switch commandHead.TYPE {
+			switch CommandType(message[1]) {
 			case PacketType:
-				var packet Packet
-				packet, err = ReadPacketWithHead(commandHead, reader)
-				if err != nil {
-					return
-				}
 				if t.udp && t.UdpRelayMode == types.NATIVE {
-					assocId = packet.ASSOC_ID
+					parsedAssocId, ok := ParsePacketAssocID(message)
+					if !ok {
+						return
+					}
+					assocId = parsedAssocId
 					if val, ok := t.udpInputMap.Load(assocId); ok {
 						if conn, ok := val.(net.Conn); ok {
 							_, _ = conn.Write(message)
@@ -212,12 +271,7 @@ func (t *clientImpl) handleMessage(quicConn *quic.Conn) (err error) {
 					}
 				}
 			case HeartbeatType:
-				var heartbeat Heartbeat
-				heartbeat, err = ReadHeartbeatWithHead(commandHead, reader)
-				if err != nil {
-					return
-				}
-				heartbeat.BytesLen()
+				// valid 2-byte heartbeat datagram
 			}
 			return
 		}()
@@ -234,13 +288,18 @@ func (t *clientImpl) deferQuicConn(quicConn *quic.Conn, err error) {
 func (t *clientImpl) forceClose(quicConn *quic.Conn, err error) {
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
+	t.forceCloseLocked(quicConn, err)
+}
+
+func (t *clientImpl) forceCloseLocked(quicConn *quic.Conn, err error) {
+	isCurrent := false
 	if quicConn == nil {
 		quicConn = t.quicConn
+		isCurrent = true
 	}
-	if quicConn != nil {
-		if quicConn == t.quicConn {
-			t.quicConn = nil
-		}
+	if quicConn != nil && quicConn == t.quicConn {
+		t.quicConn = nil
+		isCurrent = true
 	}
 	errStr := ""
 	if err != nil {
@@ -249,31 +308,36 @@ func (t *clientImpl) forceClose(quicConn *quic.Conn, err error) {
 	if quicConn != nil {
 		_ = quicConn.CloseWithError(ProtocolError, errStr)
 	}
-	udpInputMap := &t.udpInputMap
-	udpInputMap.Range(func(key uint16, value net.Conn) bool {
-		conn := value
-		_ = conn.Close()
-		udpInputMap.Delete(key)
-		return true
-	})
+	if isCurrent {
+		t.openStreams.Store(0)
+		udpInputMap := &t.udpInputMap
+		udpInputMap.Range(func(key uint16, value net.Conn) bool {
+			conn := value
+			_ = conn.Close()
+			udpInputMap.Delete(key)
+			return true
+		})
+	}
 }
 
 func (t *clientImpl) Close() {
 	t.closed.Store(true)
+	t.closeOnce.Do(func() {
+		if t.closedCh != nil {
+			close(t.closedCh)
+		}
+	})
+	t.connMutex.Lock()
 	if t.openStreams.Load() == 0 {
-		t.forceClose(nil, types.ClientClosed)
+		t.forceCloseLocked(nil, types.ClientClosed)
 	}
+	t.connMutex.Unlock()
 }
 
 func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
-	quicConn, err := t.getQuicConn(ctx)
+	quicConn, err := t.acquireQuicConn(ctx)
 	if err != nil {
 		return nil, err
-	}
-	openStreams := t.openStreams.Add(1)
-	if openStreams >= t.MaxOpenStreams {
-		t.openStreams.Add(-1)
-		return nil, types.TooManyOpenStreams
 	}
 	stream, err := func() (stream net.Conn, err error) {
 		defer func() {
@@ -283,12 +347,12 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 		defer pool.PutBuffer(buf)
 		err = NewConnect(NewAddress(metadata)).WriteTo(buf)
 		if err != nil {
-			t.openStreams.Add(-1)
+			t.releaseStream(quicConn)
 			return nil, err
 		}
 		quicStream, err := quicConn.OpenStream()
 		if err != nil {
-			t.openStreams.Add(-1)
+			t.releaseStream(quicConn)
 			return nil, err
 		}
 		stream = types.NewQuicStreamConn(
@@ -297,10 +361,7 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 			quicConn.RemoteAddr(),
 			func() {
 				time.AfterFunc(C.DefaultTCPTimeout, func() {
-					openStreams := t.openStreams.Add(-1)
-					if openStreams == 0 && t.closed.Load() {
-						t.forceClose(quicConn, types.ClientClosed)
-					}
+					t.releaseStream(quicConn)
 				})
 			},
 		)
@@ -319,18 +380,21 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 }
 
 func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
-	quicConn, err := t.getQuicConn(ctx)
+	quicConn, err := t.acquireQuicConn(ctx)
 	if err != nil {
 		return nil, err
-	}
-	openStreams := t.openStreams.Add(1)
-	if openStreams >= t.MaxOpenStreams {
-		t.openStreams.Add(-1)
-		return nil, types.TooManyOpenStreams
 	}
 
 	pipe1, pipe2 := N.Pipe()
 	var connId uint16
+	t.connMutex.Lock()
+	if t.quicConn != quicConn {
+		t.connMutex.Unlock()
+		_ = pipe1.Close()
+		_ = pipe2.Close()
+		t.releaseStream(quicConn)
+		return nil, net.ErrClosed
+	}
 	for {
 		connId = uint16(randv2.IntN(0xFFFF))
 		_, loaded := t.udpInputMap.LoadOrStore(connId, pipe1)
@@ -338,6 +402,7 @@ func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 			break
 		}
 	}
+	t.connMutex.Unlock()
 	pc := &quicStreamPacketConn{
 		connId:                connId,
 		quicConn:              quicConn,
@@ -346,12 +411,14 @@ func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 		maxUdpRelayPacketSize: t.MaxUdpRelayPacketSize,
 		deferQuicConnFn:       t.deferQuicConn,
 		closeDeferFn: func() {
-			t.udpInputMap.Delete(connId)
-			time.AfterFunc(C.DefaultUDPTimeout, func() {
-				openStreams := t.openStreams.Add(-1)
-				if openStreams == 0 && t.closed.Load() {
-					t.forceClose(quicConn, types.ClientClosed)
+			t.udpInputMap.Compute(connId, func(oldValue net.Conn, loaded bool) (net.Conn, xsync.ComputeOp) {
+				if loaded && oldValue == pipe1 {
+					return nil, xsync.DeleteOp
 				}
+				return oldValue, xsync.CancelOp
+			})
+			time.AfterFunc(C.DefaultUDPTimeout, func() {
+				t.releaseStream(quicConn)
 			})
 		},
 	}
@@ -387,6 +454,7 @@ func NewClient(clientOption *ClientOption, udp bool, dialFn types.DialFunc) *Cli
 		ClientOption: clientOption,
 		dialFn:       dialFn,
 		udp:          udp,
+		closedCh:     make(chan struct{}),
 	}
 	c := &Client{ci}
 	runtime.SetFinalizer(c, closeClient)

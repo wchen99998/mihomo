@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -21,20 +22,21 @@ type Parser[V any] func([]byte) (V, error)
 type BundleFile func() (fs.File, error)
 
 type Fetcher[V any] struct {
-	ctx          context.Context
-	ctxCancel    context.CancelFunc
-	resourceType string
-	name         string
-	vehicle      P.Vehicle
-	bundleFile   BundleFile
-	updatedAt    time.Time
-	hash         utils.HashType
-	parser       Parser[V]
-	interval     time.Duration
-	onUpdate     func(V)
-	watcher      *fswatch.Watcher
-	loadBufMutex sync.Mutex
-	backoff      slowdown.Backoff
+	ctx           context.Context
+	ctxCancel     context.CancelFunc
+	resourceType  string
+	name          string
+	vehicle       P.Vehicle
+	bundleFile    BundleFile
+	updatedAtNano atomic.Int64
+	hash          utils.HashType
+	parser        Parser[V]
+	interval      time.Duration
+	onCommit      func(V) error
+	onUpdate      func(V)
+	watcher       *fswatch.Watcher
+	loadBufMutex  sync.Mutex
+	backoff       slowdown.Backoff
 }
 
 func (f *Fetcher[V]) Name() string {
@@ -50,7 +52,28 @@ func (f *Fetcher[V]) VehicleType() P.VehicleType {
 }
 
 func (f *Fetcher[V]) UpdatedAt() time.Time {
-	return f.updatedAt
+	nano := f.updatedAtNano.Load()
+	if nano == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, nano)
+}
+
+func (f *Fetcher[V]) setUpdatedAt(t time.Time) {
+	if t.IsZero() {
+		f.updatedAtNano.Store(0)
+		return
+	}
+	f.updatedAtNano.Store(t.UnixNano())
+}
+
+// SetOnCommit registers an optional fallible commit hook executed before the
+// fetched payload and hash are persisted. Returning an error rejects the update
+// without writing to disk or advancing f.hash.
+func (f *Fetcher[V]) SetOnCommit(fn func(V) error) {
+	f.loadBufMutex.Lock()
+	f.onCommit = fn
+	f.loadBufMutex.Unlock()
 }
 
 func (f *Fetcher[V]) Initial() (V, error) {
@@ -59,7 +82,7 @@ func (f *Fetcher[V]) Initial() (V, error) {
 		buf, err := os.ReadFile(f.vehicle.Path())
 		modTime := stat.ModTime()
 		contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), false)
-		f.updatedAt = modTime // reset updatedAt to file's modTime
+		f.setUpdatedAt(modTime) // reset updatedAt to file's modTime
 
 		if err == nil {
 			err = f.startPullLoop(time.Since(modTime) > f.interval)
@@ -81,7 +104,7 @@ func (f *Fetcher[V]) Initial() (V, error) {
 				modTime = stat.ModTime()
 			}
 			contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), true)
-			f.updatedAt = modTime // reset updatedAt to file's modTime
+			f.setUpdatedAt(modTime) // reset updatedAt to file's modTime
 
 			if err == nil {
 				log.Infoln("[Provider] %s extract successful from bundle file", f.Name())
@@ -114,7 +137,11 @@ func (f *Fetcher[V]) Initial() (V, error) {
 }
 
 func (f *Fetcher[V]) Update() (V, bool, error) {
-	buf, hash, err := f.vehicle.Read(f.ctx, f.hash)
+	f.loadBufMutex.Lock()
+	oldHash := f.hash
+	f.loadBufMutex.Unlock()
+
+	buf, hash, err := f.vehicle.Read(f.ctx, oldHash)
 	if err != nil {
 		f.backoff.AddAttempt() // add a failed attempt to backoff
 		return lo.Empty[V](), false, err
@@ -135,7 +162,7 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 		if updateFile {
 			_ = os.Chtimes(f.vehicle.Path(), now, now)
 		}
-		f.updatedAt = now
+		f.setUpdatedAt(now)
 		f.backoff.Reset() // no error, reset backoff
 		return lo.Empty[V](), true, nil
 	}
@@ -149,14 +176,21 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 		f.backoff.AddAttempt() // add a failed attempt to backoff
 		return lo.Empty[V](), false, err
 	}
-	f.backoff.Reset() // no error, reset backoff
-
-	if updateFile {
-		if err = f.vehicle.Write(buf); err != nil {
+	if f.onCommit != nil {
+		if err = f.onCommit(contents); err != nil {
+			f.backoff.AddAttempt()
 			return lo.Empty[V](), false, err
 		}
 	}
-	f.updatedAt = now
+
+	if updateFile {
+		if err = f.vehicle.Write(buf); err != nil {
+			f.backoff.AddAttempt()
+			return lo.Empty[V](), false, err
+		}
+	}
+	f.backoff.Reset() // no error, reset backoff
+	f.setUpdatedAt(now)
 	f.hash = hash
 
 	if f.onUpdate != nil {
@@ -175,14 +209,23 @@ func (f *Fetcher[V]) Close() error {
 }
 
 func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
-	initialInterval := f.interval - time.Since(f.updatedAt)
-	if initialInterval > f.interval {
-		initialInterval = f.interval
-	}
-
 	if forceUpdate {
 		log.Warnln("[Provider] %s not updated for a long time, force refresh", f.Name())
 		f.updateWithLog()
+	}
+
+	// Compute initialInterval AFTER any forceUpdate so an overdue cache
+	// refreshed at startup/wake waits a full interval instead of firing an
+	// immediate duplicate fetch (and failed forceUpdates honor backoff).
+	initialInterval := f.interval - time.Since(f.UpdatedAt())
+	if initialInterval <= 0 {
+		if forceUpdate {
+			initialInterval = f.interval
+		} else {
+			initialInterval = 0
+		}
+	} else if initialInterval > f.interval {
+		initialInterval = f.interval
 	}
 	if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
 		if duration := f.backoff.ForAttempt(attempt); duration < initialInterval {

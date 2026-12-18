@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"strings"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/common/once"
@@ -46,12 +47,16 @@ func GetFingerprint(clientFingerprint string) (UClientHelloID, bool) {
 
 	if clientFingerprint == "random" {
 		fingerprint := randomFingerprint()
-		log.Debugln("use initial random HelloID:%s", fingerprint.Client)
+		if log.IsDebugEnabled() {
+			log.Debugln("use initial random HelloID:%s", fingerprint.Client)
+		}
 		return fingerprint, true
 	}
 
 	if fingerprint, ok := fingerprints[clientFingerprint]; ok {
-		log.Debugln("use specified fingerprint:%s", fingerprint.Client)
+		if log.IsDebugEnabled() {
+			log.Debugln("use specified fingerprint:%s", fingerprint.Client)
+		}
 		return fingerprint, true
 	} else {
 		log.Warnln("wrong clientFingerprint:%s", clientFingerprint)
@@ -286,28 +291,69 @@ func BuildWebsocketHandshakeState(c *UConn, config *Config) error {
 	return nil
 }
 
-func BuildRemovedX25519MLKEM768HandshakeState(c *UConn) error {
-	// Build the handshake state. This will apply every variable of the TLS of the
-	// fingerprint in the UConn
-	if err := c.BuildHandshakeState(); err != nil {
-		return err
-	}
-	// Iterate over extensions and check
-	for _, extension := range c.Extensions {
-		if ce, ok := extension.(*utls.SupportedCurvesExtension); ok {
-			ce.Curves = slices.DeleteFunc(ce.Curves, func(curveID utls.CurveID) bool {
+func removeX25519MLKEM768FromExtensions(extensions []utls.TLSExtension, clearReuseMarker bool) bool {
+	removed := false
+	for _, extension := range extensions {
+		switch ext := extension.(type) {
+		case *utls.SupportedCurvesExtension:
+			origLen := len(ext.Curves)
+			ext.Curves = slices.DeleteFunc(ext.Curves, func(curveID utls.CurveID) bool {
 				return curveID == utls.X25519MLKEM768
 			})
-		}
-		if ks, ok := extension.(*utls.KeyShareExtension); ok {
-			ks.KeyShares = slices.DeleteFunc(ks.KeyShares, func(share utls.KeyShare) bool {
+			if len(ext.Curves) != origLen {
+				removed = true
+			}
+		case *utls.KeyShareExtension:
+			origLen := len(ext.KeyShares)
+			ext.KeyShares = slices.DeleteFunc(ext.KeyShares, func(share utls.KeyShare) bool {
 				return share.Group == utls.X25519MLKEM768
 			})
+			if len(ext.KeyShares) != origLen {
+				removed = true
+				if clearReuseMarker {
+					for i := range ext.KeyShares {
+						if ext.KeyShares[i].Group == utls.X25519 && len(ext.KeyShares[i].Data) == 1 {
+							ext.KeyShares[i].Data = nil
+						}
+					}
+				}
+			}
 		}
 	}
-	// Rebuild the client hello
-	if err := c.BuildHandshakeState(); err != nil {
-		return err
+	return removed
+}
+
+func BuildRemovedX25519MLKEM768HandshakeState(c *UConn) error {
+	// Fast path: strip X25519MLKEM768 from the ClientHelloSpec BEFORE ApplyPreset
+	// so we avoid generating and discarding an ML-KEM-768 keypair and avoid
+	// marshaling ClientHello multiple times.
+	if len(c.Extensions) == 0 &&
+		len(c.HandshakeState.Hello.Raw) == 0 &&
+		c.ClientHelloID != utls.HelloGolang &&
+		c.ClientHelloID != utls.HelloCustom &&
+		!strings.HasPrefix(c.ClientHelloID.Client, "Randomized") {
+		if spec, err := utls.UTLSIdToSpec(c.ClientHelloID); err == nil {
+			removeX25519MLKEM768FromExtensions(spec.Extensions, true)
+			c.ClientHelloID = utls.HelloCustom
+			if err := c.ApplyPreset(&spec); err != nil {
+				return err
+			}
+			return c.BuildHandshakeState()
+		}
+	}
+
+	// Build the handshake state if extensions have not been populated yet.
+	if len(c.Extensions) == 0 {
+		if err := c.BuildHandshakeState(); err != nil {
+			return err
+		}
+	}
+	// Strip X25519MLKEM768 and rebuild whenever modified OR ClientHello was not yet marshaled
+	// (e.g. HelloCustom with ApplyPreset before BuildHandshakeState).
+	if removeX25519MLKEM768FromExtensions(c.Extensions, false) || len(c.HandshakeState.Hello.Raw) == 0 {
+		if err := c.BuildHandshakeState(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

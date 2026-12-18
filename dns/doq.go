@@ -161,16 +161,35 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	// be encoded as a 2-octet length field followed by the message content as
 	// specified in [RFC1035].
 	// Note: we do not support receiving multiple messages over a single connection.
-	buf := pool.Get(2 + MaxMsgSize)
-	defer pool.Put(buf)
-	b, err := msg.PackBuffer(buf[2:])
+	const initialPackBufSize = 2048
+	reqBuf := pool.Get(initialPackBufSize)
+	b, err := msg.PackBuffer(reqBuf[2:])
 	if err != nil {
+		pool.Put(reqBuf)
 		return nil, fmt.Errorf("failed to pack DNS message for DoQ: %w", err)
 	}
 	if len(b) > MaxMsgSize {
+		pool.Put(reqBuf)
 		return nil, fmt.Errorf("DNS message is too large: %d > %d", len(b), MaxMsgSize)
 	}
-	binary.BigEndian.PutUint16(buf, uint16(len(b)))
+	var writeBuf []byte
+	if len(b) > 0 && &b[0] == &reqBuf[2] {
+		binary.BigEndian.PutUint16(reqBuf[:2], uint16(len(b)))
+		writeBuf = reqBuf[:2+len(b)]
+	} else {
+		pool.Put(reqBuf)
+		reqBuf = nil
+		writeBuf = make([]byte, 2+len(b))
+		binary.BigEndian.PutUint16(writeBuf[:2], uint16(len(b)))
+		copy(writeBuf[2:], b)
+	}
+	putReqBuf := func() {
+		if reqBuf != nil {
+			pool.Put(reqBuf)
+			reqBuf = nil
+		}
+	}
+	defer putReqBuf()
 
 	var conn *quic.Conn
 	conn, err = doq.getConnection(ctx, true)
@@ -189,7 +208,8 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	})
 	defer stop()
 
-	_, err = stream.Write(buf[:2+len(b)])
+	_, err = stream.Write(writeBuf)
+	putReqBuf()
 	if err != nil {
 		return nil, fmt.Errorf("failed to write to a QUIC stream: %w", err)
 	}
@@ -201,25 +221,24 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	_ = stream.Close()
 
 	// -- reading the response ---
-	var respLen uint16
-	err = binary.Read(stream, binary.BigEndian, &respLen)
-	if err != nil {
+	var lenBuf [2]byte
+	if _, err = io.ReadFull(stream, lenBuf[:]); err != nil {
 		return nil, fmt.Errorf("reading response length from %s: %w", doq.Address(), err)
 	}
+	respLen := binary.BigEndian.Uint16(lenBuf[:])
 	if respLen == 0 {
 		return nil, fmt.Errorf("received empty response from %s", doq.Address())
 	}
-	if respLen > MaxMsgSize {
-		return nil, fmt.Errorf("received response that is too large: %d > %d", respLen, MaxMsgSize)
-	}
 
-	_, err = io.ReadFull(stream, buf[:respLen])
+	respBuf := pool.Get(int(respLen))
+	defer pool.Put(respBuf)
+	_, err = io.ReadFull(stream, respBuf[:respLen])
 	if err != nil {
 		return nil, fmt.Errorf("reading response from %s: %w", doq.Address(), err)
 	}
 
 	resp = new(D.Msg)
-	err = resp.Unpack(buf[:respLen])
+	err = resp.Unpack(respBuf[:respLen])
 	if err != nil {
 		return nil, fmt.Errorf("unpacking response from %s: %w", doq.Address(), err)
 	}

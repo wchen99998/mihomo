@@ -5,6 +5,7 @@ package packet
 import (
 	"net"
 	"strconv"
+	"sync"
 	"syscall"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -12,44 +13,53 @@ import (
 
 type enhanceUDPConn struct {
 	*net.UDPConn
-	rawConn syscall.RawConn
+	rawConnOnce sync.Once
+	rawConn     syscall.RawConn
+	rawConnErr  error
 }
 
 func (c *enhanceUDPConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
-	if c.rawConn == nil {
-		c.rawConn, _ = c.UDPConn.SyscallConn()
+	c.rawConnOnce.Do(func() {
+		c.rawConn, c.rawConnErr = c.UDPConn.SyscallConn()
+	})
+	if c.rawConnErr != nil {
+		return nil, nil, nil, c.rawConnErr
 	}
-	var readErr error
+	var res struct {
+		data    []byte
+		put     func()
+		addr    net.Addr
+		readErr error
+	}
 	err = c.rawConn.Read(func(fd uintptr) (done bool) {
 		readBuf := pool.Get(pool.UDPBufferSize)
-		put = func() {
-			_ = pool.Put(readBuf)
-		}
-		var readFrom syscall.Sockaddr
-		var readN int
-		readN, _, _, readFrom, readErr = syscall.Recvmsg(int(fd), readBuf, nil, 0)
+		readN, _, _, readFrom, readErr := syscall.Recvmsg(int(fd), readBuf, nil, 0)
 		if readN > 0 {
-			data = readBuf[:readN]
+			res.data = readBuf[:readN]
+			res.put = func() {
+				_ = pool.Put(readBuf)
+			}
 		} else {
-			put()
-			put = nil
-			data = nil
+			_ = pool.Put(readBuf)
+			res.put = nil
+			res.data = nil
 		}
 		if readErr == syscall.EAGAIN {
 			return false
 		}
+		res.readErr = readErr
 		if readFrom != nil {
 			switch from := readFrom.(type) {
 			case *syscall.SockaddrInet4:
 				ip := from.Addr // copy from.Addr; ip escapes, so this line allocates 4 bytes
-				addr = &net.UDPAddr{IP: ip[:], Port: from.Port}
+				res.addr = &net.UDPAddr{IP: ip[:], Port: from.Port}
 			case *syscall.SockaddrInet6:
 				ip := from.Addr // copy from.Addr; ip escapes, so this line allocates 16 bytes
 				zone := ""
 				if from.ZoneId != 0 {
 					zone = strconv.FormatInt(int64(from.ZoneId), 10)
 				}
-				addr = &net.UDPAddr{IP: ip[:], Port: from.Port, Zone: zone}
+				res.addr = &net.UDPAddr{IP: ip[:], Port: from.Port, Zone: zone}
 			}
 		}
 		// udp should not convert readN == 0 to io.EOF
@@ -59,11 +69,10 @@ func (c *enhanceUDPConn) WaitReadFrom() (data []byte, put func(), addr net.Addr,
 		return true
 	})
 	if err != nil {
-		return
+		return nil, nil, nil, err
 	}
-	if readErr != nil {
-		err = readErr
-		return
+	if res.readErr != nil {
+		return res.data, res.put, res.addr, res.readErr
 	}
-	return
+	return res.data, res.put, res.addr, nil
 }

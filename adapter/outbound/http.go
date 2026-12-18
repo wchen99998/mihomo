@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
+	"sync"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -17,12 +20,20 @@ import (
 	"github.com/metacubex/tls"
 )
 
+var httpBufReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReader(nil)
+	},
+}
+
 type Http struct {
 	*Base
-	user      string
-	pass      string
-	tlsConfig *tls.Config
-	option    *HttpOption
+	user          string
+	pass          string
+	tlsConfig     *tls.Config
+	option        *HttpOption
+	staticHeaders string
+	hasCustomHost bool
 }
 
 type HttpOption struct {
@@ -55,9 +66,17 @@ func (h *Http) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Me
 
 	// The proxy may send the target's first bytes right behind its response.
 	// They can end up in br, so the returned conn reads them first.
-	br := bufio.NewReader(c)
+	br := httpBufReaderPool.Get().(*bufio.Reader)
+	br.Reset(c)
 	if err := h.shakeHandContext(ctx, c, br, metadata); err != nil {
+		br.Reset(nil)
+		httpBufReaderPool.Put(br)
 		return nil, err
+	}
+	if br.Buffered() == 0 {
+		br.Reset(nil)
+		httpBufReaderPool.Put(br)
+		return c, nil
 	}
 	return N.WarpConnWithBioReader(c, br), nil
 }
@@ -95,29 +114,21 @@ func (h *Http) shakeHandContext(ctx context.Context, c net.Conn, br *bufio.Reade
 	}
 
 	addr := metadata.RemoteAddress()
-	HeaderString := "CONNECT " + addr + " HTTP/1.1\r\n"
-	tempHeaders := map[string]string{
-		"Host":             addr,
-		"User-Agent":       "Go-http-client/1.1",
-		"Proxy-Connection": "Keep-Alive",
+	buf := pool.GetBuffer()
+	defer pool.PutBuffer(buf)
+
+	buf.WriteString("CONNECT ")
+	buf.WriteString(addr)
+	buf.WriteString(" HTTP/1.1\r\n")
+	if !h.hasCustomHost {
+		buf.WriteString("Host: ")
+		buf.WriteString(addr)
+		buf.WriteString("\r\n")
 	}
+	buf.WriteString(h.staticHeaders)
+	buf.WriteString("\r\n")
 
-	for key, value := range h.option.Headers {
-		tempHeaders[key] = value
-	}
-
-	if h.user != "" && h.pass != "" {
-		auth := h.user + ":" + h.pass
-		tempHeaders["Proxy-Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(auth))
-	}
-
-	for key, value := range tempHeaders {
-		HeaderString += key + ": " + value + "\r\n"
-	}
-
-	HeaderString += "\r\n"
-
-	_, err = c.Write([]byte(HeaderString))
+	_, err = c.Write(buf.Bytes())
 
 	if err != nil {
 		return err
@@ -171,6 +182,29 @@ func NewHttp(option HttpOption) (*Http, error) {
 		}
 	}
 
+	tempHeaders := map[string]string{
+		"User-Agent":       "Go-http-client/1.1",
+		"Proxy-Connection": "Keep-Alive",
+	}
+	hasCustomHost := false
+	for key, value := range option.Headers {
+		if key == "Host" {
+			hasCustomHost = true
+		}
+		tempHeaders[key] = value
+	}
+	if option.UserName != "" && option.Password != "" {
+		auth := option.UserName + ":" + option.Password
+		tempHeaders["Proxy-Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(auth))
+	}
+	var sb strings.Builder
+	for key, value := range tempHeaders {
+		sb.WriteString(key)
+		sb.WriteString(": ")
+		sb.WriteString(value)
+		sb.WriteString("\r\n")
+	}
+
 	outbound := &Http{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
@@ -183,10 +217,12 @@ func NewHttp(option HttpOption) (*Http, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		user:      option.UserName,
-		pass:      option.Password,
-		tlsConfig: tlsConfig,
-		option:    &option,
+		user:          option.UserName,
+		pass:          option.Password,
+		tlsConfig:     tlsConfig,
+		option:        &option,
+		staticHeaders: sb.String(),
+		hasCustomHost: hasCustomHost,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	return outbound, nil

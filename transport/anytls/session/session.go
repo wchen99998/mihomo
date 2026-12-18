@@ -32,6 +32,7 @@ type Session struct {
 	dieHook func()
 
 	synDone     func()
+	synDoneSID  uint32
 	synDoneLock sync.Mutex
 
 	// pool
@@ -39,7 +40,7 @@ type Session struct {
 	idleSince time.Time
 	padding   *atomic.Pointer[padding.PaddingFactory]
 
-	peerVersion byte
+	peerVersion atomic.Uint32
 
 	// client
 	isClient       bool
@@ -90,7 +91,9 @@ func (s *Session) Run() {
 	}
 	f := newFrame(cmdSettings, 0)
 	f.data = settings.ToBytes()
+	s.connLock.Lock()
 	s.buffering = true
+	s.connLock.Unlock()
 	s.writeControlFrame(f)
 
 	go s.recvLoop()
@@ -115,6 +118,12 @@ func (s *Session) Close() error {
 		once = true
 	})
 	if once {
+		s.synDoneLock.Lock()
+		if s.synDone != nil {
+			s.synDone()
+			s.synDone = nil
+		}
+		s.synDoneLock.Unlock()
 		if s.dieHook != nil {
 			s.dieHook()
 			s.dieHook = nil
@@ -133,18 +142,28 @@ func (s *Session) Close() error {
 
 // OpenStream is used to create a new stream for CLIENT
 func (s *Session) OpenStream() (*Stream, error) {
+	return s.openStreamWithHook(nil)
+}
+
+func (s *Session) openStreamWithHook(dieHook func()) (*Stream, error) {
 	if s.IsClosed() {
 		return nil, io.ErrClosedPipe
 	}
 
 	sid := s.streamId.Add(1)
 	stream := newStream(sid, s)
+	stream.dieHook = dieHook
 
-	if sid >= 2 && s.peerVersion >= 2 {
+	if sid >= 2 && s.peerVersion.Load() >= 2 {
 		s.synDoneLock.Lock()
+		if s.IsClosed() {
+			s.synDoneLock.Unlock()
+			return nil, io.ErrClosedPipe
+		}
 		if s.synDone != nil {
 			s.synDone()
 		}
+		s.synDoneSID = sid
 		s.synDone = util.NewDeadlineWatcher(time.Second*3, func() {
 			s.Close()
 		})
@@ -155,7 +174,9 @@ func (s *Session) OpenStream() (*Stream, error) {
 		return nil, err
 	}
 
+	s.connLock.Lock()
 	s.buffering = false // proxy Write it's SocksAddr to flush the buffer
+	s.connLock.Unlock()
 
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
@@ -225,9 +246,10 @@ func (s *Session) recvLoop() error {
 				s.streamLock.Unlock()
 			case cmdSYNACK: // should be client only
 				s.synDoneLock.Lock()
-				if s.synDone != nil {
+				if s.synDone != nil && s.synDoneSID == sid {
 					s.synDone()
 					s.synDone = nil
+					s.synDoneSID = 0
 				}
 				s.synDoneLock.Unlock()
 				if hdr.Length() > 0 {
@@ -284,7 +306,7 @@ func (s *Session) recvLoop() error {
 						}
 						// check client's version
 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(v))
 							// send cmdServerSettings
 							f := newFrame(cmdServerSettings, 0)
 							f.data = util.StringMap{
@@ -345,7 +367,7 @@ func (s *Session) recvLoop() error {
 						// check server's version
 						m := util.StringMapFromBytes(buffer)
 						if v, err := strconv.Atoi(m["v"]); err == nil {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(v))
 						}
 					}
 					pool.Put(buffer)

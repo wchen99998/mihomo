@@ -24,6 +24,59 @@ import (
 var ErrNotHandshakeComplete = errors.New("tls connection not handshake complete")
 var ErrNotTLS13 = errors.New("XTLS Vision based on TLS 1.3 outer connection")
 
+type tlsBufferOffsets struct {
+	inputOffset    uintptr
+	rawInputOffset uintptr
+	hasInput       bool
+	hasRawInput    bool
+}
+
+var (
+	bytesReaderType = reflect.TypeOf(bytes.Reader{})
+	bytesBufferType = reflect.TypeOf(bytes.Buffer{})
+
+	gotlsConnOffsets   = lookupTLSBufferOffsets(reflect.TypeOf(gotls.Conn{}))
+	metaTLSConnOffsets = lookupTLSBufferOffsets(reflect.TypeOf(tls.Conn{}))
+	utlsConnOffsets    = lookupTLSBufferOffsets(reflect.TypeOf(tlsC.Conn{}))
+)
+
+func lookupTLSBufferOffsets(t reflect.Type) (o tlsBufferOffsets) {
+	if f, ok := t.FieldByName("input"); ok && f.Type == bytesReaderType {
+		o.inputOffset = f.Offset
+		o.hasInput = true
+	}
+	if f, ok := t.FieldByName("rawInput"); ok && f.Type == bytesBufferType {
+		o.rawInputOffset = f.Offset
+		o.hasRawInput = true
+	}
+	return o
+}
+
+const maxUnwrapDepth = 64
+
+func isNilAny(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func isNilNetConn(c net.Conn) bool {
+	if c == nil {
+		return true
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		return tc == nil
+	}
+	return isNilAny(c)
+}
+
 func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error) {
 	c := &Conn{
 		ExtendedReader:             N.NewExtendedReader(conn),
@@ -34,63 +87,85 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 		readProcess:                true,
 		readFilterUUID:             true,
 		writeFilterApplicationData: true,
-		writeOnceUserUUID:          userUUID.Bytes(),
 	}
-	var t reflect.Type
-	var p unsafe.Pointer
+	c.writeOnceUserUUID = c.userUUID[:]
+	c.writeHasUUID.Store(true)
+
+	var (
+		offsets tlsBufferOffsets
+		p       unsafe.Pointer
+		found   bool
+	)
 	var upstream any = tlsConn
-	for {
+	for depth := 0; depth < maxUnwrapDepth && upstream != nil; depth++ {
+		matchedKnown := false
 		switch underlying := upstream.(type) {
 		case *gotls.Conn:
-			//log.Debugln("type tls")
-			tlsConn = underlying
-			c.netConn = underlying.NetConn()
-			t = reflect.TypeOf(underlying).Elem()
-			p = unsafe.Pointer(underlying)
-			break
+			matchedKnown = true
+			if underlying != nil {
+				tlsConn = underlying
+				c.netConn = underlying.NetConn()
+				offsets = gotlsConnOffsets
+				p = unsafe.Pointer(underlying)
+				found = true
+			}
 		case *tls.Conn:
-			//log.Debugln("type tls")
-			tlsConn = underlying
-			c.netConn = underlying.NetConn()
-			t = reflect.TypeOf(underlying).Elem()
-			p = unsafe.Pointer(underlying)
-			break
+			matchedKnown = true
+			if underlying != nil {
+				tlsConn = underlying
+				c.netConn = underlying.NetConn()
+				offsets = metaTLSConnOffsets
+				p = unsafe.Pointer(underlying)
+				found = true
+			}
 		case *tlsC.Conn:
-			//log.Debugln("type *tlsC.Conn")
-			tlsConn = underlying
-			c.netConn = underlying.NetConn()
-			t = reflect.TypeOf(underlying).Elem()
-			p = unsafe.Pointer(underlying)
-			break
+			matchedKnown = true
+			if underlying != nil {
+				tlsConn = underlying
+				c.netConn = underlying.NetConn()
+				offsets = utlsConnOffsets
+				p = unsafe.Pointer(underlying)
+				found = true
+			}
 		case *tlsC.UConn:
-			//log.Debugln("type *tlsC.UConn")
-			tlsConn = underlying
-			c.netConn = underlying.NetConn()
-			t = reflect.TypeOf(underlying.Conn).Elem()
-			//log.Debugln("t:%v", t)
-			p = unsafe.Pointer(underlying.Conn)
-			break
+			matchedKnown = true
+			if underlying != nil && underlying.Conn != nil {
+				tlsConn = underlying
+				c.netConn = underlying.NetConn()
+				offsets = utlsConnOffsets
+				p = unsafe.Pointer(underlying.Conn)
+				found = true
+			}
 		case *encryption.CommonConn:
-			//log.Debugln("type *encryption.CommonConn")
-			tlsConn = underlying
-			c.netConn = underlying.Conn
-			t = reflect.TypeOf(underlying).Elem()
-			p = unsafe.Pointer(underlying)
+			matchedKnown = true
+			if underlying != nil {
+				tlsConn = underlying
+				c.netConn = underlying.Conn
+				c.input, c.rawInput = underlying.VisionBuffers()
+				p = nil
+				found = true
+			}
+		}
+		if !matchedKnown && isNilAny(upstream) {
 			break
 		}
 		if u, ok := upstream.(N.ReaderWithUpstream); !ok || !u.ReaderReplaceable() { // must replaceable
 			break
 		}
+		var next any
 		if u, ok := upstream.(N.WithUpstreamReader); ok {
-			upstream = u.UpstreamReader()
-			continue
+			next = u.UpstreamReader()
+		} else if u, ok := upstream.(N.WithUpstream); ok {
+			next = u.Upstream()
+		} else {
+			break
 		}
-		if u, ok := upstream.(N.WithUpstream); ok {
-			upstream = u.Upstream()
-			continue
+		if next == nil {
+			break
 		}
+		upstream = next
 	}
-	if t == nil || p == nil {
+	if !found || isNilNetConn(c.netConn) {
 		log.Warnln("vision: not a valid supported TLS connection: %s", reflect.TypeOf(tlsConn))
 		return nil, fmt.Errorf(`failed to use vision, maybe "tls" is not enable and "encryption" is empty`)
 	}
@@ -103,11 +178,13 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 		}
 	}
 
-	if i, ok := t.FieldByName("input"); ok {
-		c.input = (*bytes.Reader)(unsafe.Add(p, i.Offset))
-	}
-	if r, ok := t.FieldByName("rawInput"); ok {
-		c.rawInput = (*bytes.Buffer)(unsafe.Add(p, r.Offset))
+	if p != nil {
+		if offsets.hasInput {
+			c.input = (*bytes.Reader)(unsafe.Add(p, offsets.inputOffset))
+		}
+		if offsets.hasRawInput {
+			c.rawInput = (*bytes.Buffer)(unsafe.Add(p, offsets.rawInputOffset))
+		}
 	}
 	return c, nil
 }

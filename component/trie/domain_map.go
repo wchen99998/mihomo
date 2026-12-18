@@ -185,7 +185,7 @@ func (index *domainMapIndex) match(nodeID int, domain string) int {
 	}
 	for offset := 0; offset < len(part); offset++ {
 		if part[offset] >= utf8.RuneSelf {
-			part = byteReverse(strings.ToLower(utils.Reverse(part)))
+			part = byteReverse(utils.Reverse(strings.ToLower(part)))
 			break
 		}
 	}

@@ -117,11 +117,17 @@ func (t tunnel) NatTable() C.NatTable {
 }
 
 func (t tunnel) Proxies() map[string]C.Proxy {
-	return proxies
+	configMux.RLock()
+	p := proxies
+	configMux.RUnlock()
+	return p
 }
 
 func (t tunnel) Providers() map[string]P.ProxyProvider {
-	return providers
+	configMux.RLock()
+	p := providers
+	configMux.RUnlock()
+	return p
 }
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
@@ -217,12 +223,18 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, newRuleProvi
 
 // Proxies return all proxies
 func Proxies() map[string]C.Proxy {
-	return proxies
+	configMux.RLock()
+	p := proxies
+	configMux.RUnlock()
+	return p
 }
 
 // Providers return all compatible providers
 func Providers() map[string]P.ProxyProvider {
-	return providers
+	configMux.RLock()
+	p := providers
+	configMux.RUnlock()
+	return p
 }
 
 // RuleProviders return all loaded rule providers
@@ -283,14 +295,25 @@ func fixMetadata(metadata *C.Metadata) {
 	// first unmap dstIP
 	metadata.DstIP = metadata.DstIP.Unmap()
 	// handle IP string on host
-	if ip, err := netip.ParseAddr(metadata.Host); err == nil {
-		metadata.DstIP = ip.Unmap()
-		metadata.Host = ""
+	if metadata.Host != "" {
+		if ip, err := netip.ParseAddr(metadata.Host); err == nil {
+			metadata.DstIP = ip.Unmap()
+			metadata.Host = ""
+		}
 	}
 }
 
 func needLookupIP(metadata *C.Metadata) bool {
 	return resolver.MappingEnabled() && metadata.Host == "" && metadata.DstIP.IsValid()
+}
+
+func preCheckMetadata(metadata *C.Metadata) error {
+	if needLookupIP(metadata) {
+		if _, exist := resolver.FindHostByIP(metadata.DstIP); !exist && resolver.IsFakeIP(metadata.DstIP) {
+			return fmt.Errorf("fake DNS record %s missing", metadata.DstIP)
+		}
+	}
+	return nil
 }
 
 func preHandleMetadata(metadata *C.Metadata) error {
@@ -313,9 +336,11 @@ func preHandleMetadata(metadata *C.Metadata) error {
 		} else if resolver.IsFakeIP(metadata.DstIP) {
 			return fmt.Errorf("fake DNS record %s missing", metadata.DstIP)
 		}
-	} else if node, ok := resolver.DefaultHosts.Search(metadata.Host, true); ok {
-		// try use domain mapping
-		metadata.Host = node.Domain
+	} else if metadata.Host != "" {
+		if node, ok := resolver.DefaultHosts.Search(metadata.Host, true); ok {
+			// try use domain mapping
+			metadata.Host = node.Domain
+		}
 	}
 
 	return nil
@@ -335,9 +360,11 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		attemptProcessLookup = metadata.Type != C.INNER
 	)
 
-	if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
-		metadata.DstIP, _ = node.RandIP()
-		resolved = true
+	if metadata.Host != "" {
+		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
+			metadata.DstIP, _ = node.RandIP()
+			resolved = true
+		}
 	}
 
 	helper := C.RuleMatchHelper{
@@ -347,9 +374,13 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 				defer cancel()
 				ip, err := resolver.ResolveIP(ctx, metadata.Host)
 				if err != nil {
-					log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
+					if log.IsDebugEnabled() {
+						log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
+					}
 				} else {
-					log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
+					if log.IsDebugEnabled() {
+						log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
+					}
 					metadata.DstIP = ip
 				}
 				resolved = true
@@ -362,7 +393,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 					// normal check for process
 					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
 					if err != nil {
-						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
+						if log.IsDebugEnabled() {
+							log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
+						}
 					} else {
 						metadata.Process = filepath.Base(path)
 						metadata.ProcessPath = path
@@ -438,24 +471,25 @@ func handleUDPConn(packet C.PacketAdapter) {
 	}
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
 
-	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+	if err := preCheckMetadata(metadata); err != nil { // precheck without modify metadata
 		packet.Drop()
 		log.Debugln("[Metadata PreHandle] error: %s", err)
 		return
 	}
 
 	key := packet.Key()
+	var baseSender *packetSender
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
-		sender := newPacketSender()
+		baseSender = newPacketSender()
 		if sniffingEnable && snifferDispatcher.Enable() {
-			return snifferDispatcher.UDPSniff(packet, sender)
+			return snifferDispatcher.UDPSniff(packet, baseSender)
 		}
-		return sender
+		return baseSender
 	})
 	if !loaded {
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
-			originMetadata := metadata  // save origin metadata
-			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
+			originMetadata := metadata   // save origin metadata
+			metadata := metadata.Clone() // don't modify PacketAdapter's metadata
 
 			if err := sender.DoSniff(metadata); err != nil {
 				log.Warnln("[UDP] DoSniff error: %s", err.Error())
@@ -489,7 +523,12 @@ func handleUDPConn(packet C.PacketAdapter) {
 			oAddrPort := dialMetadata.AddrPort()
 			writeBackProxy := nat.NewWriteBackProxy(packet)
 
-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
+			var deadlineTracker *udpDeadlineTracker
+			if baseSender != nil {
+				deadlineTracker = &baseSender.deadlineTracker
+				deadlineTracker.init(pc)
+			}
+			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort, deadlineTracker)
 			return pc, writeBackProxy, nil
 		}
 
@@ -632,6 +671,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 }
 
 func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
+	if !log.Enabled(log.WARNING) {
+		return
+	}
 	if rule == nil {
 		log.Warnln("[%s] dial %s %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
 	} else {
@@ -640,6 +682,9 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 }
 
 func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+	if !log.Enabled(log.INFO) {
+		return
+	}
 	switch {
 	case metadata.SpecialProxy != "":
 		log.Infoln("[%s] %s --> %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())

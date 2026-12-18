@@ -17,6 +17,7 @@ type Tunnel interface {
 type byNameProxyDialer struct {
 	proxyName string
 	tunnel    C.Tunnel
+	statistic bool
 }
 
 func (d byNameProxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -29,7 +30,7 @@ func (d byNameProxyDialer) DialContext(ctx context.Context, network, address str
 	if !ok {
 		return nil, fmt.Errorf("proxyName[%s] not found", d.proxyName)
 	}
-	return New(proxy, true).DialContext(ctx, network, address)
+	return New(proxy, d.statistic).DialContext(ctx, network, address)
 }
 
 func (d byNameProxyDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
@@ -42,9 +43,13 @@ func (d byNameProxyDialer) ListenPacket(ctx context.Context, network, address st
 	if !ok {
 		return nil, fmt.Errorf("proxyName[%s] not found", d.proxyName)
 	}
-	return New(proxy, true).ListenPacket(ctx, network, address, rAddrPort)
+	return New(proxy, d.statistic).ListenPacket(ctx, network, address, rAddrPort)
 }
 
 func NewByName(proxyName string, tunnel C.Tunnel) C.Dialer {
-	return byNameProxyDialer{proxyName: proxyName, tunnel: tunnel}
+	return NewByNameWithStatistic(proxyName, tunnel, true)
+}
+
+func NewByNameWithStatistic(proxyName string, tunnel C.Tunnel, statistic bool) C.Dialer {
+	return byNameProxyDialer{proxyName: proxyName, tunnel: tunnel, statistic: statistic}
 }

@@ -3,6 +3,8 @@
 package tproxy
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -96,38 +98,61 @@ func udpAddrFamily(net string, lAddr, rAddr netip.AddrPort) int {
 	return syscall.AF_INET6
 }
 
-func getOrigDst(oob []byte) (netip.AddrPort, error) {
-	// oob contains socket control messages which we need to parse.
-	scms, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("parse control message: %w", err)
+func getOrigDstAndDSCP(oob []byte, flags int) (netip.AddrPort, uint8, error) {
+	if flags&unix.MSG_CTRUNC != 0 {
+		return netip.AddrPort{}, 0, errors.New("control message truncated")
 	}
 
-	// retrieve the destination address from the SCM.
-	var sa unix.Sockaddr
+	// oob contains socket control messages which we need to parse once.
+	scms, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return netip.AddrPort{}, 0, fmt.Errorf("parse control message: %w", err)
+	}
+
+	var (
+		rAddr      netip.AddrPort
+		hasOrigDst bool
+		origDstErr error
+		dscp       uint8
+		hasDSCP    bool
+	)
 	for i := range scms {
-		sa, err = unix.ParseOrigDstAddr(&scms[i])
-		if err == nil {
+		m := &scms[i]
+		if !hasOrigDst {
+			if addr, ok, err := parseOrigDstSCM(m); ok {
+				if err != nil {
+					origDstErr = err
+				} else {
+					rAddr = addr
+					hasOrigDst = true
+				}
+				continue
+			}
+		}
+		if !hasDSCP {
+			if v, ok := parseDSCPSCM(m); ok {
+				dscp = v
+				hasDSCP = true
+			}
+		}
+		if hasOrigDst && hasDSCP {
 			break
 		}
 	}
 
-	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("retrieve destination: %w", err)
+	if !hasOrigDst {
+		if origDstErr == nil {
+			origDstErr = syscall.EINVAL
+		}
+		return netip.AddrPort{}, 0, fmt.Errorf("retrieve destination: %w", origDstErr)
 	}
 
-	// encode the destination address into a cmsg.
-	var rAddr netip.AddrPort
-	switch v := sa.(type) {
-	case *unix.SockaddrInet4:
-		rAddr = netip.AddrPortFrom(netip.AddrFrom4(v.Addr), uint16(v.Port))
-	case *unix.SockaddrInet6:
-		rAddr = netip.AddrPortFrom(netip.AddrFrom16(v.Addr), uint16(v.Port))
-	default:
-		return netip.AddrPort{}, fmt.Errorf("unsupported address type: %T", v)
-	}
+	return rAddr, dscp, nil
+}
 
-	return rAddr, nil
+func getOrigDst(oob []byte) (netip.AddrPort, error) {
+	rAddr, _, err := getOrigDstAndDSCP(oob, 0)
+	return rAddr, err
 }
 
 func getDSCP(oob []byte) (uint8, error) {
@@ -135,31 +160,57 @@ func getDSCP(oob []byte) (uint8, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse control message: %w", err)
 	}
-	var dscp uint8
 	for i := range scms {
-		dscp, err = parseDSCP(&scms[i])
-		if err == nil {
-			break
+		if dscp, ok := parseDSCPSCM(&scms[i]); ok {
+			return dscp, nil
 		}
 	}
-
-	if err != nil {
-		return 0, fmt.Errorf("retrieve DSCP: %w", err)
-	}
-	return dscp, nil
+	return 0, nil
 }
 
-func parseDSCP(m *unix.SocketControlMessage) (uint8, error) {
+func parseOrigDstSCM(m *unix.SocketControlMessage) (netip.AddrPort, bool, error) {
+	switch {
+	case m.Header.Level == unix.SOL_IP && m.Header.Type == unix.IP_ORIGDSTADDR:
+		if len(m.Data) < unix.SizeofSockaddrInet4 {
+			return netip.AddrPort{}, true, syscall.EINVAL
+		}
+	case m.Header.Level == unix.SOL_IPV6 && m.Header.Type == unix.IPV6_ORIGDSTADDR:
+		if len(m.Data) < unix.SizeofSockaddrInet6 {
+			return netip.AddrPort{}, true, syscall.EINVAL
+		}
+	default:
+		return netip.AddrPort{}, false, nil
+	}
+
+	sa, err := unix.ParseOrigDstAddr(m)
+	if err != nil {
+		return netip.AddrPort{}, true, err
+	}
+
+	switch v := sa.(type) {
+	case *unix.SockaddrInet4:
+		return netip.AddrPortFrom(netip.AddrFrom4(v.Addr), uint16(v.Port)), true, nil
+	case *unix.SockaddrInet6:
+		return netip.AddrPortFrom(netip.AddrFrom16(v.Addr), uint16(v.Port)), true, nil
+	default:
+		return netip.AddrPort{}, true, fmt.Errorf("unsupported address type: %T", v)
+	}
+}
+
+func parseDSCPSCM(m *unix.SocketControlMessage) (uint8, bool) {
 	switch {
 	case m.Header.Level == unix.SOL_IP && m.Header.Type == unix.IP_TOS:
-		dscp := uint8(m.Data[0] >> 2)
-		return dscp, nil
-
+		if len(m.Data) < 1 {
+			return 0, false
+		}
+		return m.Data[0] >> 2, true
 	case m.Header.Level == unix.SOL_IPV6 && m.Header.Type == unix.IPV6_TCLASS:
-		dscp := uint8(m.Data[0] >> 2)
-		return dscp, nil
-
+		if len(m.Data) < 4 {
+			return 0, false
+		}
+		tclass := binary.NativeEndian.Uint32(m.Data[:4])
+		return uint8((tclass >> 2) & 0x3f), true
 	default:
-		return 0, nil
+		return 0, false
 	}
 }

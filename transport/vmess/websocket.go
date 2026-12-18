@@ -2,7 +2,6 @@ package vmess
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -174,19 +173,14 @@ func (wsc *websocketConn) Close() error {
 }
 
 func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
-	base64DataBuf := &bytes.Buffer{}
-	base64EarlyDataEncoder := base64.NewEncoder(base64.RawURLEncoding, base64DataBuf)
-
-	earlyDataBuf := bytes.NewBuffer(earlyData)
-	if _, err := base64EarlyDataEncoder.Write(earlyDataBuf.Next(wsedc.config.MaxEarlyData)); err != nil {
-		return fmt.Errorf("failed to encode early data: %w", err)
+	n := len(earlyData)
+	if n > wsedc.config.MaxEarlyData {
+		n = wsedc.config.MaxEarlyData
 	}
+	encodedEarlyData := base64.RawURLEncoding.EncodeToString(earlyData[:n])
+	remaining := earlyData[n:]
 
-	if err := base64EarlyDataEncoder.Close(); err != nil {
-		return fmt.Errorf("failed to encode early data tail: %w", err)
-	}
-
-	conn, err := streamWebsocketConn(wsedc.ctx, wsedc.underlay, wsedc.config, base64DataBuf)
+	conn, err := streamWebsocketConn(wsedc.ctx, wsedc.underlay, wsedc.config, encodedEarlyData, true)
 	if err != nil {
 		_ = wsedc.Close()
 		return fmt.Errorf("failed to dial WebSocket: %w", err)
@@ -194,8 +188,8 @@ func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
 
 	wsedc.conn = N.NewExtendedConn(conn)
 	close(wsedc.dialed)
-	if earlyDataBuf.Len() != 0 {
-		_, err = wsedc.conn.Write(earlyDataBuf.Bytes())
+	if len(remaining) != 0 {
+		_, err = wsedc.conn.Write(remaining)
 	}
 
 	return err
@@ -218,10 +212,12 @@ func (wsedc *websocketWithEarlyDataConn) Write(b []byte) (int, error) {
 func (wsedc *websocketWithEarlyDataConn) WriteBuffer(buffer *buf.Buffer) error {
 	select {
 	case <-wsedc.ctx.Done():
+		buffer.Release()
 		return io.ErrClosedPipe
 	case <-wsedc.dialed:
 		return wsedc.conn.WriteBuffer(buffer)
 	default:
+		defer buffer.Release()
 		if err := wsedc.dial(buffer.Bytes()); err != nil {
 			return err
 		}
@@ -334,7 +330,7 @@ func streamWebsocketWithEarlyDataConn(conn net.Conn, c *WebsocketConfig) (net.Co
 	return N.NewDeadlineConn(conn), nil
 }
 
-func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig, earlyData *bytes.Buffer) (_ net.Conn, err error) {
+func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig, earlyData string, hasEarlyData bool) (_ net.Conn, err error) {
 	u, err := url.Parse(c.Path)
 	if err != nil {
 		return nil, fmt.Errorf("parse url %s error: %w", c.Path, err)
@@ -423,12 +419,11 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 		request.Header.Set("Sec-WebSocket-Key", secKey)
 	}
 
-	if earlyData != nil {
-		earlyDataString := earlyData.String()
+	if hasEarlyData {
 		if c.EarlyDataHeaderName == "" {
-			uri.Path += earlyDataString
+			uri.Path += earlyData
 		} else {
-			request.Header.Set(c.EarlyDataHeaderName, earlyDataString)
+			request.Header.Set(c.EarlyDataHeaderName, earlyData)
 		}
 	}
 
@@ -506,7 +501,7 @@ func StreamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig)
 		return streamWebsocketWithEarlyDataConn(conn, c)
 	}
 
-	return streamWebsocketConn(ctx, conn, c, nil)
+	return streamWebsocketConn(ctx, conn, c, "", false)
 }
 
 func newWebsocketConn(conn net.Conn, state ws.State) *websocketConn {

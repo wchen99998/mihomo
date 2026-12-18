@@ -27,31 +27,33 @@ func RequestUDPSize(msg *D.Msg) int {
 }
 
 func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration) error {
-	buff := pool.Get(pool.UDPBufferSize)
 	defer func() {
-		_ = pool.Put(buff)
 		_ = conn.Close()
 	}()
+	var header [2]byte
 	for {
 		if readTimeout > 0 {
 			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		}
 
-		length := uint16(0)
-		if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
+			break
+		}
+		length := binary.BigEndian.Uint16(header[:])
+
+		if int(length) > pool.UDPBufferSize {
 			break
 		}
 
-		if int(length) > len(buff) {
-			break
-		}
-
+		buff := pool.Get(pool.UDPBufferSize)
 		n, err := io.ReadFull(conn, buff[:length])
 		if err != nil {
+			_ = pool.Put(buff)
 			break
 		}
 
 		err = func() error {
+			defer pool.Put(buff)
 			ctx, cancel := context.WithTimeout(ctx, DefaultDnsRelayTimeout)
 			defer cancel()
 			inData := buff[:n]
@@ -61,7 +63,7 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
 				return err
 			}
 
-			if &msg[0] == &outBuff[0] { // msg is still in the buff
+			if len(msg) > 0 && &msg[0] == &outBuff[0] { // msg is still in the buff
 				binary.BigEndian.PutUint16(buff[:2], uint16(len(msg)))
 				outBuff = buff[:2+len(msg)]
 			} else { // buff not big enough (WTF???)

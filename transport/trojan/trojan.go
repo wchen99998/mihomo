@@ -56,14 +56,16 @@ func writePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
 	defer pool.PutBuffer(buf)
 
 	buf.Write(socks5Addr)
-	binary.Write(buf, binary.BigEndian, uint16(len(payload)))
+	payloadLen := len(payload)
+	buf.WriteByte(byte(payloadLen >> 8))
+	buf.WriteByte(byte(payloadLen))
 	buf.Write(crlf)
 	buf.Write(payload)
 
 	if _, err := w.Write(buf.Bytes()); err != nil {
 		return 0, err
 	}
-	return len(payload), nil
+	return payloadLen, nil
 }
 
 func WritePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
@@ -133,13 +135,20 @@ var _ N.EnhancePacketConn = (*PacketConn)(nil)
 
 type PacketConn struct {
 	net.Conn
-	remain int
-	rAddr  net.Addr
-	mux    sync.Mutex
+	remain  int
+	rAddr   net.Addr
+	mux     sync.Mutex
+	addrBuf [socks5.MaxAddrLen]byte
+	hdrBuf  [4]byte
 }
 
 func (pc *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	return WritePacket(pc, socks5.ParseAddrToSocksAddr(addr), b)
+	var addrBuf [socks5.MaxAddrLen]byte
+	dst := socks5.AppendAddrFromNetAddr(addrBuf[:0], addr)
+	if dst == nil {
+		return 0, errors.New("address is invalid")
+	}
+	return WritePacket(pc, dst, b)
 }
 
 func (pc *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -182,7 +191,7 @@ func (pc *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 	pc.mux.Lock()
 	defer pc.mux.Unlock()
 
-	destination, err := socks5.ReadAddr0(pc.Conn)
+	destination, err := socks5.ReadAddr(pc.Conn, pc.addrBuf[:])
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -192,43 +201,29 @@ func (pc *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 	}
 	addr = udpAddr
 
-	data = pool.Get(pool.UDPBufferSize)
-	put = func() {
-		_ = pool.Put(data)
-	}
-
-	_, err = io.ReadFull(pc.Conn, data[:2+2]) // u16be length + CR LF
+	_, err = io.ReadFull(pc.Conn, pc.hdrBuf[:]) // u16be length + CR LF
 	if err != nil {
-		if put != nil {
-			put()
-		}
 		return nil, nil, nil, err
 	}
-	length := binary.BigEndian.Uint16(data)
+	length := int(binary.BigEndian.Uint16(pc.hdrBuf[:2]))
 	if length > maxLength {
-		if put != nil {
-			put()
-		}
 		return nil, nil, nil, errors.New("packet invalid")
 	}
-
-	if length > 0 {
-		data = data[:length]
-		_, err = io.ReadFull(pc.Conn, data)
-		if err != nil {
-			if put != nil {
-				put()
-			}
-			return nil, nil, nil, err
-		}
-	} else {
-		if put != nil {
-			put()
-		}
+	if length == 0 {
 		return nil, nil, addr, nil
 	}
 
-	return
+	readBuf := pool.Get(length)
+	put = func() {
+		_ = pool.Put(readBuf)
+	}
+	_, err = io.ReadFull(pc.Conn, readBuf)
+	if err != nil {
+		put()
+		return nil, nil, nil, err
+	}
+
+	return readBuf, put, addr, nil
 }
 
 func NewPacketConn(conn net.Conn) *PacketConn {

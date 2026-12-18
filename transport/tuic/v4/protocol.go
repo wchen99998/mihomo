@@ -222,18 +222,68 @@ func NewPacket(ASSOC_ID uint32, LEN uint16, ADDR Address, DATA []byte) Packet {
 	}
 }
 
+func readUint16BE(r BufferedReader) (uint16, error) {
+	hi, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	lo, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	return uint16(hi)<<8 | uint16(lo), nil
+}
+
+func readUint32BE(r BufferedReader) (uint32, error) {
+	b0, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	b1, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	b2, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	b3, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	return uint32(b0)<<24 | uint32(b1)<<16 | uint32(b2)<<8 | uint32(b3), nil
+}
+
+func writeUint16BE(w BufferedWriter, v uint16) error {
+	if err := w.WriteByte(byte(v >> 8)); err != nil {
+		return err
+	}
+	return w.WriteByte(byte(v))
+}
+
+func writeUint32BE(w BufferedWriter, v uint32) error {
+	if err := w.WriteByte(byte(v >> 24)); err != nil {
+		return err
+	}
+	if err := w.WriteByte(byte(v >> 16)); err != nil {
+		return err
+	}
+	if err := w.WriteByte(byte(v >> 8)); err != nil {
+		return err
+	}
+	return w.WriteByte(byte(v))
+}
+
 func ReadPacketWithHead(head CommandHead, reader BufferedReader) (c Packet, err error) {
 	c.CommandHead = head
 	if c.CommandHead.TYPE != PacketType {
 		err = fmt.Errorf("error command type: %s", c.CommandHead.TYPE)
 		return
 	}
-	err = binary.Read(reader, binary.BigEndian, &c.ASSOC_ID)
-	if err != nil {
+	if c.ASSOC_ID, err = readUint32BE(reader); err != nil {
 		return
 	}
-	err = binary.Read(reader, binary.BigEndian, &c.LEN)
-	if err != nil {
+	if c.LEN, err = readUint16BE(reader); err != nil {
 		return
 	}
 	c.ADDR, err = ReadAddress(reader)
@@ -248,6 +298,39 @@ func ReadPacketWithHead(head CommandHead, reader BufferedReader) (c Packet, err 
 	return
 }
 
+// ParsePacketAssocID validates a complete raw TUIC v4 Packet datagram and extracts its ASSOC_ID without allocations.
+func ParsePacketAssocID(raw []byte) (assocID uint32, ok bool) {
+	if len(raw) < 8 || CommandType(raw[1]) != PacketType {
+		return 0, false
+	}
+	assocID = binary.BigEndian.Uint32(raw[2:6])
+	size := int(binary.BigEndian.Uint16(raw[6:8]))
+	offset := 8
+	if offset >= len(raw) {
+		return 0, false
+	}
+	addrType := raw[offset]
+	offset++
+	switch addrType {
+	case AtypIPv4:
+		offset += net.IPv4len + 2
+	case AtypIPv6:
+		offset += net.IPv6len + 2
+	case AtypDomainName:
+		if offset >= len(raw) {
+			return 0, false
+		}
+		domainLen := int(raw[offset])
+		offset += 1 + domainLen + 2
+	default:
+		offset += 2
+	}
+	if offset+size > len(raw) {
+		return 0, false
+	}
+	return assocID, true
+}
+
 func ReadPacket(reader BufferedReader) (c Packet, err error) {
 	head, err := ReadCommandHead(reader)
 	if err != nil {
@@ -257,16 +340,13 @@ func ReadPacket(reader BufferedReader) (c Packet, err error) {
 }
 
 func (c Packet) WriteTo(writer BufferedWriter) (err error) {
-	err = c.CommandHead.WriteTo(writer)
-	if err != nil {
+	if err = c.CommandHead.WriteTo(writer); err != nil {
 		return
 	}
-	err = binary.Write(writer, binary.BigEndian, c.ASSOC_ID)
-	if err != nil {
+	if err = writeUint32BE(writer, c.ASSOC_ID); err != nil {
 		return
 	}
-	err = binary.Write(writer, binary.BigEndian, c.LEN)
-	if err != nil {
+	if err = writeUint16BE(writer, c.LEN); err != nil {
 		return
 	}
 	err = c.ADDR.WriteTo(writer)
@@ -304,8 +384,7 @@ func ReadDissociateWithHead(head CommandHead, reader BufferedReader) (c Dissocia
 		err = fmt.Errorf("error command type: %s", c.CommandHead.TYPE)
 		return
 	}
-	err = binary.Read(reader, binary.BigEndian, &c.ASSOC_ID)
-	if err != nil {
+	if c.ASSOC_ID, err = readUint32BE(reader); err != nil {
 		return
 	}
 	return
@@ -320,15 +399,10 @@ func ReadDissociate(reader BufferedReader) (c Dissociate, err error) {
 }
 
 func (c Dissociate) WriteTo(writer BufferedWriter) (err error) {
-	err = c.CommandHead.WriteTo(writer)
-	if err != nil {
+	if err = c.CommandHead.WriteTo(writer); err != nil {
 		return
 	}
-	err = binary.Write(writer, binary.BigEndian, c.ASSOC_ID)
-	if err != nil {
-		return
-	}
-	return
+	return writeUint32BE(writer, c.ASSOC_ID)
 }
 
 func (c Dissociate) BytesLen() int {
@@ -521,7 +595,7 @@ func ReadAddress(reader BufferedReader) (c Address, err error) {
 		if err != nil {
 			return
 		}
-		c.ADDR = make([]byte, addrLen+1)
+		c.ADDR = make([]byte, int(addrLen)+1)
 		c.ADDR[0] = addrLen
 		_, err = io.ReadFull(reader, c.ADDR[1:])
 		if err != nil {
@@ -529,8 +603,7 @@ func ReadAddress(reader BufferedReader) (c Address, err error) {
 		}
 	}
 
-	err = binary.Read(reader, binary.BigEndian, &c.PORT)
-	if err != nil {
+	if c.PORT, err = readUint16BE(reader); err != nil {
 		return
 	}
 	return
@@ -545,11 +618,7 @@ func (c Address) WriteTo(writer BufferedWriter) (err error) {
 	if err != nil {
 		return
 	}
-	err = binary.Write(writer, binary.BigEndian, c.PORT)
-	if err != nil {
-		return
-	}
-	return
+	return writeUint16BE(writer, c.PORT)
 }
 
 func (c Address) String() string {

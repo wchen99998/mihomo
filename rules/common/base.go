@@ -34,11 +34,11 @@ func ParseParams(params []string) (isSrc bool, noResolve bool) {
 	return
 }
 
-func trimArr(arr []string) (r []string) {
-	for _, e := range arr {
-		r = append(r, strings.Trim(e, " "))
+func trimArr(arr []string) []string {
+	for i, e := range arr {
+		arr[i] = strings.Trim(e, " ")
 	}
-	return
+	return arr
 }
 
 // ParseRulePayload parse rule format like:

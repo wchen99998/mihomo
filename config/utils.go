@@ -182,6 +182,85 @@ func validateDialerProxies(proxies map[string]C.Proxy) error {
 		}
 	}
 
+	// Check for inescapable cycles through proxy groups (where every reachable
+	// member of a dialer-proxy group leads back into a cycle). Memoized by
+	// adapter identity to keep traversal linear and avoid name shadowing across
+	// providers and top-level proxies.
+	type groupMembers interface {
+		Proxies() []C.Proxy
+	}
+	for name, dp := range graph {
+		dpProxy := proxies[dp]
+		if dpProxy == nil {
+			continue
+		}
+		if _, isGroup := dpProxy.Adapter().(groupMembers); !isGroup {
+			continue
+		}
+		rootAdapter := proxies[name].Adapter()
+		const (
+			escUnknown = iota
+			escVisiting
+			escYes
+			escNo
+		)
+		memo := map[C.ProxyAdapter]int{rootAdapter: escVisiting}
+		var hasEscape func(p C.Proxy) bool
+		hasEscape = func(p C.Proxy) bool {
+			if p == nil {
+				return true
+			}
+			ad := p.Adapter()
+			switch memo[ad] {
+			case escVisiting:
+				return false
+			case escYes:
+				return true
+			case escNo:
+				return false
+			}
+			memo[ad] = escVisiting
+
+			var escaped bool
+			if gm, isGroup := ad.(groupMembers); isGroup {
+				members := gm.Proxies()
+				if len(members) == 0 {
+					escaped = true
+				} else {
+					for _, m := range members {
+						if m == nil {
+							continue
+						}
+						if hasEscape(m) {
+							escaped = true
+							break
+						}
+					}
+				}
+			} else if nextDP := p.ProxyInfo().DialerProxy; nextDP != "" {
+				nextProxy, ok := proxies[nextDP]
+				if !ok {
+					escaped = true
+				} else {
+					escaped = hasEscape(nextProxy)
+				}
+			} else {
+				escaped = true
+			}
+
+			if escaped {
+				memo[ad] = escYes
+			} else {
+				memo[ad] = escNo
+			}
+			return escaped
+		}
+
+		if !hasEscape(dpProxy) {
+			return fmt.Errorf("proxy [%s] has circular dialer-proxy dependency through group [%s]", name, dp)
+		}
+	}
+
 	return nil
 }
 

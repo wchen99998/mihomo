@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -22,12 +23,57 @@ type PoolClient struct {
 	tcpClientsMutex sync.Mutex
 	udpClients      list.List[Client]
 	udpClientsMutex sync.Mutex
+	closed          atomic.Bool
+}
+
+func (t *PoolClient) Close() error {
+	if !t.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	var toClose []Client
+	t.tcpClientsMutex.Lock()
+	for it := t.tcpClients.Front(); it != nil; {
+		next := it.Next()
+		if it.Value != nil {
+			toClose = append(toClose, it.Value)
+		}
+		t.tcpClients.Remove(it)
+		it = next
+	}
+	t.tcpClientsMutex.Unlock()
+
+	t.udpClientsMutex.Lock()
+	for it := t.udpClients.Front(); it != nil; {
+		next := it.Next()
+		if it.Value != nil {
+			toClose = append(toClose, it.Value)
+		}
+		t.udpClients.Remove(it)
+		it = next
+	}
+	t.udpClientsMutex.Unlock()
+
+	for _, client := range toClose {
+		client.Close()
+	}
+	return nil
 }
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
-	conn, err := t.getClient(false).DialContext(ctx, metadata)
+	if t.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	client := t.getClient(false)
+	if client == nil {
+		return nil, net.ErrClosed
+	}
+	conn, err := client.DialContext(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		conn, err = t.newClient(false).DialContext(ctx, metadata)
+		client = t.newClient(false)
+		if client == nil {
+			return nil, net.ErrClosed
+		}
+		conn, err = client.DialContext(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
@@ -36,9 +82,20 @@ func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net
 }
 
 func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
-	pc, err := t.getClient(true).ListenPacket(ctx, metadata)
+	if t.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	client := t.getClient(true)
+	if client == nil {
+		return nil, net.ErrClosed
+	}
+	pc, err := client.ListenPacket(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		pc, err = t.newClient(true).ListenPacket(ctx, metadata)
+		client = t.newClient(true)
+		if client == nil {
+			return nil, net.ErrClosed
+		}
+		pc, err = client.ListenPacket(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
@@ -56,6 +113,10 @@ func (t *PoolClient) newClient(udp bool) (client Client) {
 
 	clientsMutex.Lock()
 	defer clientsMutex.Unlock()
+
+	if t.closed.Load() {
+		return nil
+	}
 
 	if t.newClientOptionV4 != nil {
 		client = NewClientV4(t.newClientOptionV4, udp, t.dialFn)
@@ -77,46 +138,53 @@ func (t *PoolClient) getClient(udp bool) Client {
 		clientsMutex = &t.udpClientsMutex
 	}
 	var bestClient Client
+	var expired []Client
+	now := time.Now()
 
-	func() {
-		clientsMutex.Lock()
-		defer clientsMutex.Unlock()
-		for it := clients.Front(); it != nil; {
-			client := it.Value
-			if client == nil {
-				next := it.Next()
-				clients.Remove(it)
-				it = next
-				continue
-			}
-			if bestClient == nil {
-				bestClient = client
-			} else {
-				if client.OpenStreams() < bestClient.OpenStreams() {
-					bestClient = client
-				}
-			}
-			it = it.Next()
+	clientsMutex.Lock()
+	if t.closed.Load() {
+		clientsMutex.Unlock()
+		return nil
+	}
+	for it := clients.Front(); it != nil; {
+		client := it.Value
+		if client == nil {
+			next := it.Next()
+			clients.Remove(it)
+			it = next
+			continue
 		}
-		for it := clients.Front(); it != nil; {
-			client := it.Value
-			if client != bestClient && client.OpenStreams() == 0 && time.Now().Sub(client.LastVisited()) > 30*time.Minute {
-				client.Close()
-				next := it.Next()
-				clients.Remove(it)
-				it = next
-				continue
-			}
-			it = it.Next()
+		if bestClient == nil {
+			bestClient = client
+		} else if client.OpenStreams() < bestClient.OpenStreams() {
+			bestClient = client
 		}
-	}()
+		it = it.Next()
+	}
+	for it := clients.Front(); it != nil; {
+		client := it.Value
+		if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > 30*time.Minute {
+			expired = append(expired, client)
+			next := it.Next()
+			clients.Remove(it)
+			it = next
+			continue
+		}
+		it = it.Next()
+	}
+	if bestClient != nil {
+		bestClient.SetLastVisited(now)
+	}
+	clientsMutex.Unlock()
+
+	for _, client := range expired {
+		client.Close()
+	}
 
 	if bestClient == nil {
 		return t.newClient(udp)
-	} else {
-		bestClient.SetLastVisited(time.Now())
-		return bestClient
 	}
+	return bestClient
 }
 
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {
