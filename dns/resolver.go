@@ -173,6 +173,14 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	if len(m.Question) > 1 && m.Opcode == D.OpcodeQuery {
+		resp := new(D.Msg)
+		resp.SetRcode(m, D.RcodeFormatError)
+		return resp, nil
+	}
+	if !isCacheableRequest(m) {
+		return r.exchangeIsolated(ctx, m)
+	}
 	q := m.Question[0]
 	key := makeQuestionCacheKey(q)
 	continueFetch := false
@@ -196,6 +204,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 	msg, expireTime, hit := getMsgFromCacheByKey(r.cache, key, true)
 	if hit {
+		msg.Id = m.Id
 		if log.IsDebugEnabled() {
 			log.Debugln("[DNS] cache hit %s --> %s, expire at %s", msgToDomain(m), msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		}
@@ -210,6 +219,23 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		return
 	}
 	return r.exchangeWithoutCache(ctx, m, key)
+}
+
+// exchangeIsolated executes a non-cacheable contextual request (e.g. DO=1, CD=1,
+// client ECS, non-QUERY opcode) directly against upstreams without reading from
+// or writing to the shared cache or joining shared singleflight work.
+func (r *Resolver) exchangeIsolated(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	req := cloneMsg(m)
+	q := req.Question[0]
+	if isIPRequest(q) {
+		return r.ipExchange(ctx, req)
+	}
+	if matched := r.matchPolicy(req); len(matched) != 0 {
+		res, _, err := batchExchange(ctx, matched, req)
+		return res, err
+	}
+	res, _, err := batchExchange(ctx, r.main, req)
+	return res, err
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
@@ -507,8 +533,13 @@ func (r *Resolver) BootstrapResolverExcludingTailscale(host, name string) resolv
 }
 
 func (r *Resolver) ClearCache() {
-	if r != nil && r.cache != nil {
-		r.cache.Clear()
+	if r != nil {
+		if r.cache != nil {
+			r.cache.Clear()
+		}
+		if dr := r.defaultResolver; dr != nil {
+			dr.ClearCache()
+		}
 	}
 }
 

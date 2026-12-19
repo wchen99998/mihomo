@@ -90,7 +90,9 @@ type dnsCacheKey struct {
 }
 
 func makeDNSCacheKey(name string, qtype, qclass uint16) dnsCacheKey {
-	if len(name) > 1 && name[len(name)-1] == '.' {
+	if name == "" || name == "." {
+		name = "."
+	} else if D.IsFqdn(name) {
 		name = name[:len(name)-1]
 	}
 	return dnsCacheKey{
@@ -102,6 +104,28 @@ func makeDNSCacheKey(name string, qtype, qclass uint16) dnsCacheKey {
 
 func makeQuestionCacheKey(q D.Question) dnsCacheKey {
 	return makeDNSCacheKey(q.Name, q.Qtype, q.Qclass)
+}
+
+// isCacheableRequest reports whether m is a standard single-question QUERY
+// without contextual flags (CD/AD) or EDNS0 options (DO, ECS, COOKIE, etc.)
+// that would make sharing a cache entry or singleflight across callers unsafe.
+func isCacheableRequest(m *D.Msg) bool {
+	if m == nil || len(m.Question) != 1 || m.Opcode != D.OpcodeQuery || m.CheckingDisabled || m.AuthenticatedData {
+		return false
+	}
+	if len(m.Answer) != 0 || len(m.Ns) != 0 {
+		return false
+	}
+	for _, rr := range m.Extra {
+		opt, ok := rr.(*D.OPT)
+		if !ok {
+			return false
+		}
+		if opt.Version() != 0 || opt.Do() || len(opt.Option) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 type cachedMsgSlabA1 struct {
@@ -249,6 +273,21 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
 }
 
 func putMsgToCacheByKey(c dnsCache, key dnsCacheKey, q D.Question, msg *D.Msg) {
+	if msg == nil {
+		return
+	}
+	// Reject malformed messages containing nil RRs or misplaced OPT records outside Extra.
+	for _, rr := range msg.Answer {
+		if rr == nil || rr.Header().Rrtype == D.TypeOPT {
+			return
+		}
+	}
+	for _, rr := range msg.Ns {
+		if rr == nil || rr.Header().Rrtype == D.TypeOPT {
+			return
+		}
+	}
+
 	// skip dns cache for acme challenge
 	if q.Qtype == D.TypeTXT && strings.HasPrefix(q.Name, "_acme-challenge.") {
 		if log.IsDebugEnabled() {
@@ -520,8 +559,7 @@ func msgToIP(msg *D.Msg) (ips []netip.Addr) {
 	if len(msg.Answer) == 0 {
 		return nil
 	}
-	ips = make([]netip.Addr, 0, len(msg.Answer))
-	for _, answer := range msg.Answer {
+	for i, answer := range msg.Answer {
 		var ip netip.Addr
 		switch ans := answer.(type) {
 		case *D.AAAA:
@@ -534,8 +572,10 @@ func msgToIP(msg *D.Msg) (ips []netip.Addr) {
 		if !ip.IsValid() {
 			continue
 		}
-		ip = ip.Unmap()
-		ips = append(ips, ip)
+		if ips == nil {
+			ips = make([]netip.Addr, 0, len(msg.Answer)-i)
+		}
+		ips = append(ips, ip.Unmap())
 	}
 	return
 }

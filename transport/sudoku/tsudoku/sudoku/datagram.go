@@ -30,6 +30,7 @@ type Datagrams struct {
 
 // NewDatagrams returns the tables of direction d in layout l.
 func NewDatagrams(k Keys, d Dir, l Layout) *Datagrams {
+	ensurePackedTables()
 	dg := &Datagrams{grid: k.mapping(d, "tsudoku datagram"), layout: l}
 	for i := range dg.byteOf {
 		dg.byteOf[i] = -1

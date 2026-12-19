@@ -251,29 +251,6 @@ func TestBatchExchangeRCodeClientRace(t *testing.T) {
 }
 
 func TestCloneMsgIsolatesEDNS0SubnetSlice(t *testing.T) {
-	seenECS := make(chan string, 1)
-	client := &mockDNSClient{
-		addr: "mock://ecs",
-		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
-			var ecsStr string
-			if opt := m.IsEdns0(); opt != nil {
-				for _, o := range opt.Option {
-					if sub, ok := o.(*D.EDNS0_SUBNET); ok {
-						ecsStr = sub.Address.String()
-					}
-				}
-			}
-			select {
-			case seenECS <- ecsStr:
-			default:
-			}
-			return makeAResponse(m.Question[0].Name, "10.0.0.1", 60, false), nil
-		},
-	}
-	r := NewResolverFromClient(client)
-	q := D.Question{Name: "ecs.test.", Qtype: D.TypeA, Qclass: D.ClassINET}
-	r.cache.SetWithExpire(makeQuestionCacheKey(q), makeAResponse("ecs.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
-
 	req := new(D.Msg)
 	req.SetQuestion("ecs.test.", D.TypeA)
 	ecsAddr := net.IP{203, 0, 113, 1}
@@ -286,18 +263,229 @@ func TestCloneMsgIsolatesEDNS0SubnetSlice(t *testing.T) {
 		},
 	}
 
-	_, err := r.ExchangeContext(context.Background(), req)
-	require.NoError(t, err)
-
-	// Mutate caller's ECS byte slice immediately after ExchangeContext returns.
+	cloned := cloneMsg(req)
+	// Mutate caller's ECS byte slice immediately after cloning.
 	ecsAddr[3] = 254
 
-	select {
-	case got := <-seenECS:
-		assert.Equal(t, "203.0.113.1", got, "background refresh must see cloned ECS bytes, not mutated caller slice")
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for background refresh")
+	opt := cloned.IsEdns0()
+	require.NotNil(t, opt)
+	require.Len(t, opt.Option, 1)
+	sub, ok := opt.Option[0].(*D.EDNS0_SUBNET)
+	require.True(t, ok)
+	assert.Equal(t, "203.0.113.1", sub.Address.String(), "cloneMsg must deep-copy EDNS0_SUBNET bytes")
+}
+
+func TestDNSCacheKeyEscapedDotsAndRoot(t *testing.T) {
+	assert.Equal(t,
+		makeDNSCacheKey("", D.TypeA, D.ClassINET),
+		makeDNSCacheKey(".", D.TypeA, D.ClassINET),
+		"empty host and root must share the same canonical root key",
+	)
+	assert.Equal(t,
+		makeDNSCacheKey("example.com", D.TypeA, D.ClassINET),
+		makeDNSCacheKey("example.com.", D.TypeA, D.ClassINET),
+	)
+	// Escaped literal trailing dot: "a\." is NOT an FQDN, its FQDN is "a\..".
+	kEscapedRel := makeDNSCacheKey(`a\.`, D.TypeA, D.ClassINET)
+	kEscapedFQDN := makeDNSCacheKey(`a\..`, D.TypeA, D.ClassINET)
+	kDanglingBS := makeDNSCacheKey(`a\`, D.TypeA, D.ClassINET)
+	assert.Equal(t, kEscapedRel, kEscapedFQDN, "escaped dot host and its FQDN must match")
+	assert.NotEqual(t, kEscapedRel, kDanglingBS, "escaped trailing dot must not be stripped into dangling backslash")
+
+	// Even number of backslashes before dot: "a\\." IS an FQDN for "a\\".
+	assert.Equal(t,
+		makeDNSCacheKey(`a\\`, D.TypeA, D.ClassINET),
+		makeDNSCacheKey(`a\\.`, D.TypeA, D.ClassINET),
+	)
+}
+
+func TestMsgToIPLazyAlloc(t *testing.T) {
+	cnameOnly := &D.Msg{
+		Answer: []D.RR{
+			&D.CNAME{
+				Hdr:    D.RR_Header{Name: "a.example.", Rrtype: D.TypeCNAME, Class: D.ClassINET, Ttl: 60},
+				Target: "b.example.",
+			},
+			&D.TXT{
+				Hdr: D.RR_Header{Name: "a.example.", Rrtype: D.TypeTXT, Class: D.ClassINET, Ttl: 60},
+				Txt: []string{"hello"},
+			},
+		},
 	}
+	assert.Nil(t, msgToIP(cnameOnly))
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = msgToIP(cnameOnly)
+	})
+	assert.Equal(t, float64(0), allocs, "msgToIP must not allocate for answers with no A/AAAA records")
+
+	mixed := &D.Msg{
+		Answer: []D.RR{
+			cnameOnly.Answer[0],
+			&D.A{
+				Hdr: D.RR_Header{Name: "b.example.", Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
+				A:   net.ParseIP("93.184.216.34").To4(),
+			},
+		},
+	}
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("93.184.216.34")}, msgToIP(mixed))
+}
+
+func TestExchangeContextMultiQuestionFormErr(t *testing.T) {
+	upstreamCalled := atomic.Int32{}
+	client := &mockDNSClient{
+		addr: "mock://multi",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			upstreamCalled.Add(1)
+			return makeAResponse(m.Question[0].Name, "1.1.1.1", 60, false), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+	q := new(D.Msg)
+	q.SetQuestion("one.example.", D.TypeA)
+	q.Question = append(q.Question, D.Question{Name: "two.example.", Qtype: D.TypeA, Qclass: D.ClassINET})
+
+	resp, err := r.ExchangeContext(context.Background(), q)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, D.RcodeFormatError, resp.Rcode)
+	assert.Equal(t, int32(0), upstreamCalled.Load())
+
+	svc := NewService(r, NewEnhancer(EnhancerConfig{IPv6: true, EnhancedMode: C.DNSNormal}))
+	sResp, err := svc.ServeMsg(context.Background(), q)
+	require.NoError(t, err)
+	require.NotNil(t, sResp)
+	assert.Equal(t, D.RcodeFormatError, sResp.Rcode)
+}
+
+func TestExchangeContextIsolatesContextualRequests(t *testing.T) {
+	upstreamCalls := atomic.Int32{}
+	client := &mockDNSClient{
+		addr: "mock://ctx",
+		fn: func(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+			upstreamCalls.Add(1)
+			if m.CheckingDisabled {
+				return makeAResponse(m.Question[0].Name, "10.0.0.2", 60, false), nil
+			}
+			if opt := m.IsEdns0(); opt != nil && (opt.Do() || len(opt.Option) > 0) {
+				return makeAResponse(m.Question[0].Name, "10.0.0.3", 60, false), nil
+			}
+			return makeAResponse(m.Question[0].Name, "10.0.0.1", 60, false), nil
+		},
+	}
+	r := NewResolverFromClient(client)
+
+	// 1. Prime cache with ordinary query.
+	plain := new(D.Msg)
+	plain.SetQuestion("ctx.example.", D.TypeA)
+	plain.Id = 1001
+	resp, err := r.ExchangeContext(context.Background(), plain)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, msgToIP(resp))
+	assert.Equal(t, int32(1), upstreamCalls.Load())
+
+	// 2. Plain query with empty EDNS0 OPT (DO=0, no options) MUST still hit cache and echo caller ID.
+	plainEDNS := new(D.Msg)
+	plainEDNS.SetQuestion("ctx.example.", D.TypeA)
+	plainEDNS.Id = 2002
+	plainEDNS.SetEdns0(1232, false)
+	resp, err = r.ExchangeContext(context.Background(), plainEDNS)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(2002), resp.Id)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, msgToIP(resp))
+	assert.Equal(t, int32(1), upstreamCalls.Load(), "plain empty EDNS0 must hit shared cache")
+
+	// 3. CD=1 MUST bypass shared cache and NOT overwrite it.
+	cdReq := new(D.Msg)
+	cdReq.SetQuestion("ctx.example.", D.TypeA)
+	cdReq.CheckingDisabled = true
+	resp, err = r.ExchangeContext(context.Background(), cdReq)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, msgToIP(resp))
+	assert.Equal(t, int32(2), upstreamCalls.Load())
+
+	// 4. DO=1 MUST bypass shared cache and NOT overwrite it.
+	doReq := new(D.Msg)
+	doReq.SetQuestion("ctx.example.", D.TypeA)
+	doReq.SetEdns0(1232, true)
+	resp, err = r.ExchangeContext(context.Background(), doReq)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.3")}, msgToIP(resp))
+	assert.Equal(t, int32(3), upstreamCalls.Load())
+
+	// 5. Client ECS MUST bypass shared cache and NOT overwrite it.
+	ecsReq := new(D.Msg)
+	ecsReq.SetQuestion("ctx.example.", D.TypeA)
+	ecsReq.Extra = []D.RR{
+		&D.OPT{
+			Hdr: D.RR_Header{Name: ".", Rrtype: D.TypeOPT},
+			Option: []D.EDNS0{
+				&D.EDNS0_SUBNET{Code: D.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.IP{203, 0, 113, 1}},
+			},
+		},
+	}
+	resp, err = r.ExchangeContext(context.Background(), ecsReq)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.3")}, msgToIP(resp))
+	assert.Equal(t, int32(4), upstreamCalls.Load())
+
+	// 6. Plain cached entry remains intact and unpoisoned.
+	resp, err = r.ExchangeContext(context.Background(), plain)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, msgToIP(resp))
+	assert.Equal(t, int32(4), upstreamCalls.Load())
+}
+
+func TestResolversClearCacheClearsBootstrap(t *testing.T) {
+	rs := NewResolver(Config{})
+	require.NotNil(t, rs.Resolver)
+	require.NotNil(t, rs.Resolver.defaultResolver)
+
+	q := D.Question{Name: "boot.example.", Qtype: D.TypeA, Qclass: D.ClassINET}
+	putMsgToCache(rs.Resolver.cache, q, makeAResponse("boot.example.", "1.1.1.1", 60, false))
+	putMsgToCache(rs.Resolver.defaultResolver.cache, q, makeAResponse("boot.example.", "8.8.8.8", 60, false))
+
+	_, _, hitMain := getMsgFromCache(rs.Resolver.cache, q)
+	_, _, hitBoot := getMsgFromCache(rs.Resolver.defaultResolver.cache, q)
+	require.True(t, hitMain)
+	require.True(t, hitBoot)
+
+	rs.ClearCache()
+
+	_, _, hitMain = getMsgFromCache(rs.Resolver.cache, q)
+	_, _, hitBoot = getMsgFromCache(rs.Resolver.defaultResolver.cache, q)
+	assert.False(t, hitMain)
+	assert.False(t, hitBoot, "Resolvers.ClearCache must clear bootstrap defaultResolver cache")
+}
+
+func TestWithFakeIPSkipsNonINETAndBuildsCleanReply(t *testing.T) {
+	p4, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.18.0.0/28"), Size: 16})
+	require.NoError(t, err)
+	skipper := &fakeip.Skipper{}
+
+	nextCalled := false
+	mw := withFakeIP(skipper, p4, nil, 1)(func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
+		nextCalled = true
+		return handleMsgWithEmptyAnswer(r), nil
+	})
+
+	// Non-IN query must bypass FakeIP synthesis.
+	chReq := new(D.Msg)
+	chReq.Question = []D.Question{{Name: "version.bind.", Qtype: D.TypeA, Qclass: D.ClassCHAOS}}
+	_, err = mw(icontext.NewDNSContext(context.Background()), chReq)
+	require.NoError(t, err)
+	assert.True(t, nextCalled, "non-ClassINET query must not be synthesized as ClassINET FakeIP")
+
+	// Normal IN A query must not leak caller AD flag or Extra records into FakeIP reply.
+	nextCalled = false
+	inReq := new(D.Msg)
+	inReq.SetQuestion("clean.example.", D.TypeA)
+	inReq.AuthenticatedData = true
+	inReq.SetEdns0(1232, false)
+	resp, err := mw(icontext.NewDNSContext(context.Background()), inReq)
+	require.NoError(t, err)
+	assert.False(t, nextCalled)
+	assert.False(t, resp.AuthenticatedData, "FakeIP reply must not copy caller AD bit")
+	assert.Empty(t, resp.Extra, "FakeIP reply must not copy caller Extra records")
 }
 
 func TestWithFakeIPSkipsRootAndFailsCleanlyOnInvalidIP(t *testing.T) {

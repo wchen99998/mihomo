@@ -151,6 +151,9 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 	return func(next handler) handler {
 		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
 			q := r.Question[0]
+			if q.Qclass != D.ClassINET {
+				return next(ctx, r)
+			}
 
 			host := strings.TrimRight(q.Name, ".")
 			if host == "" || skipper.ShouldSkipped(host) {
@@ -168,7 +171,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 					return nil, errors.New("fake-ip allocation failed")
 				}
 				rr = &D.A{
-					Hdr: D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
+					Hdr: D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: uint32(fakeIPTTL)},
 					A:   ip.AsSlice(),
 				}
 			case D.TypeAAAA:
@@ -180,7 +183,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 					return nil, errors.New("fake-ip allocation failed")
 				}
 				rr = &D.AAAA{
-					Hdr:  D.RR_Header{Name: q.Name, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
+					Hdr:  D.RR_Header{Name: q.Name, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: uint32(fakeIPTTL)},
 					AAAA: ip.AsSlice(),
 				}
 			case D.TypeSVCB, D.TypeHTTPS:
@@ -189,14 +192,13 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 				return next(ctx, r)
 			}
 
-			msg := r.Copy()
-			msg.Answer = []D.RR{rr}
-
-			ctx.SetType(icontext.DNSTypeFakeIP)
-			setMsgTTL(msg, uint32(fakeIPTTL))
+			msg := new(D.Msg)
 			msg.SetRcode(r, D.RcodeSuccess)
+			msg.Answer = []D.RR{rr}
 			msg.Authoritative = true
 			msg.RecursionAvailable = true
+
+			ctx.SetType(icontext.DNSTypeFakeIP)
 
 			return msg, nil
 		}

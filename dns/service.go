@@ -18,6 +18,11 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 	if len(msg.Question) == 0 {
 		return nil, errors.New("at least one question is required")
 	}
+	if len(msg.Question) > 1 && msg.Opcode == D.OpcodeQuery {
+		r := new(D.Msg)
+		r.SetRcode(msg, D.RcodeFormatError)
+		return r, nil
+	}
 
 	r, err := s.handler(icontext.NewDNSContext(ctx), msg)
 	if err != nil {

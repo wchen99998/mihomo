@@ -3,6 +3,7 @@ package sudoku
 import (
 	"errors"
 	"math/bits"
+	"sync"
 
 	"golang.org/x/exp/slices"
 )
@@ -34,37 +35,43 @@ const (
 	notHint = 0xFF
 )
 
-var hintSets [2]hintSet
+var (
+	hintSets     [2]hintSet
+	hintSetsOnce sync.Once
+)
 
-func init() {
-	for l := range hintSets {
-		h := &hintSets[l]
-		for i := 0; i < 64; i++ {
-			cell, v := byte(i>>2), byte(i&3)
-			if l == int(Dense) {
-				h.hint[i] = 0x40 | v<<4 | cell
-				h.pad[i&31] = 0x20 | byte(i&31)
-			} else {
-				h.hint[i] = v<<5 | cell
-				h.pad[i&31] = 0x10<<(3*(i>>3&1)) | byte(i&7)
+func ensureHintSets() {
+	hintSetsOnce.Do(func() {
+		for l := range hintSets {
+			h := &hintSets[l]
+			for i := 0; i < 64; i++ {
+				cell, v := byte(i>>2), byte(i&3)
+				if l == int(Dense) {
+					h.hint[i] = 0x40 | v<<4 | cell
+					h.pad[i&31] = 0x20 | byte(i&31)
+				} else {
+					h.hint[i] = v<<5 | cell
+					h.pad[i&31] = 0x10<<(3*(i>>3&1)) | byte(i&7)
+				}
+			}
+			for b := range h.of {
+				h.of[b] = notHint
+			}
+			for i, b := range h.hint {
+				h.of[b] = byte(i)
+			}
+			for _, b := range h.pad {
+				h.of[b] = isPad
 			}
 		}
-		for b := range h.of {
-			h.of[b] = notHint
-		}
-		for i, b := range h.hint {
-			h.of[b] = byte(i)
-		}
-		for _, b := range h.pad {
-			h.of[b] = isPad
-		}
-	}
-	d := &hintSets[Dense]
-	d.hint[63], d.of['\n'] = '\n', 63 // 0x7F goes as '\n', and reads as itself too
+		d := &hintSets[Dense]
+		d.hint[63], d.of['\n'] = '\n', 63 // 0x7F goes as '\n', and reads as itself too
+	})
 }
 
 // LayoutOf returns the layout of the ASCII stream whose first byte is b.
 func LayoutOf(b byte) Layout {
+	ensureHintSets()
 	if hintSets[Dense].of[b] != notHint {
 		return Dense
 	}
@@ -86,43 +93,50 @@ var (
 // puzzleCount is len(puzzles), so that init allocates them once.
 const puzzleCount = 25728
 
-func init() {
-	for g, grid := range Grids {
-		for c, v := range grid {
-			hintGrids[c<<2|int(v)][g>>6] |= 1 << (g & 63)
-		}
-	}
-	// Renaming the values of a grid gives a grid, and keeps the cells any
-	// two grids agree on: the cells that tell a grid apart are those of its
-	// class up to renaming. So 12 classes are searched rather than 288
-	// grids, each keyed by its grid renamed to begin 0, 1, 2, 3.
-	quads := make(map[Grid][]uint16, 12)
-	puzzles = make([]uint32, 0, puzzleCount)
-	for g, grid := range Grids {
-		var name [4]uint8
-		for i, v := range grid[:4] {
-			name[v] = uint8(i)
-		}
-		var key Grid
-		for c, v := range grid {
-			key[c] = name[v]
-		}
-		qs, ok := quads[key]
-		if !ok {
-			qs = quadsOf(&grid)
-			quads[key] = qs
-		}
-		puzzleStart[g] = uint32(len(puzzles))
-		for _, q := range qs {
-			var p uint32
-			for i := 0; i < 4; i++ {
-				c := uint8(q >> (4 * i) & 15)
-				p |= uint32(c<<2|grid[c]) << (8 * i)
+var asciiTablesOnce sync.Once
+
+// ensureASCIITables lazily initializes hintSets, hintGrids, puzzles, and
+// puzzleStart (~107 KiB + O(16^4) quad search) on first ASCII codec use.
+func ensureASCIITables() {
+	ensureHintSets()
+	asciiTablesOnce.Do(func() {
+		for g, grid := range Grids {
+			for c, v := range grid {
+				hintGrids[c<<2|int(v)][g>>6] |= 1 << (g & 63)
 			}
-			puzzles = append(puzzles, p)
 		}
-	}
-	puzzleStart[288] = uint32(len(puzzles))
+		// Renaming the values of a grid gives a grid, and keeps the cells any
+		// two grids agree on: the cells that tell a grid apart are those of its
+		// class up to renaming. So 12 classes are searched rather than 288
+		// grids, each keyed by its grid renamed to begin 0, 1, 2, 3.
+		quads := make(map[Grid][]uint16, 12)
+		puzzles = make([]uint32, 0, puzzleCount)
+		for g, grid := range Grids {
+			var name [4]uint8
+			for i, v := range grid[:4] {
+				name[v] = uint8(i)
+			}
+			var key Grid
+			for c, v := range grid {
+				key[c] = name[v]
+			}
+			qs, ok := quads[key]
+			if !ok {
+				qs = quadsOf(&grid)
+				quads[key] = qs
+			}
+			puzzleStart[g] = uint32(len(puzzles))
+			for _, q := range qs {
+				var p uint32
+				for i := 0; i < 4; i++ {
+					c := uint8(q >> (4 * i) & 15)
+					p |= uint32(c<<2|grid[c]) << (8 * i)
+				}
+				puzzles = append(puzzles, p)
+			}
+		}
+		puzzleStart[288] = uint32(len(puzzles))
+	})
 }
 
 // quadsOf returns the cells a < b < c < d, as a | b<<4 | c<<8 | d<<12 in
@@ -171,6 +185,7 @@ type ASCII struct {
 // NewASCII derives the mapping from key; label separates independent
 // mappings under one key, such as the two directions.
 func NewASCII(key []byte, label string) *ASCII {
+	ensureASCIITables()
 	a := new(ASCII)
 	for i := range a.byteOf {
 		a.byteOf[i] = -1
@@ -192,6 +207,7 @@ type ASCIIEncoder struct {
 }
 
 func (a *ASCII) NewEncoder(l Layout, paddingRate float64) *ASCIIEncoder {
+	ensureASCIITables()
 	e := &ASCIIEncoder{a: a, h: &hintSets[l], lead: l == LowEntropy}
 	var x uint64
 	e.r, x = newRNG().next()
@@ -244,6 +260,7 @@ type ASCIIDecoder struct {
 }
 
 func (a *ASCII) NewDecoder(l Layout) *ASCIIDecoder {
+	ensureASCIITables()
 	return &ASCIIDecoder{a: a, of: &hintSets[l].of}
 }
 

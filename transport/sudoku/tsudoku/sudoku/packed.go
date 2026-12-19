@@ -2,6 +2,7 @@ package sudoku
 
 import (
 	"errors"
+	"sync"
 
 	"golang.org/x/exp/slices"
 )
@@ -89,27 +90,35 @@ var (
 	gridOf    [32][1024]uint16 // symbol -> grid index, or 288
 )
 
-func init() {
-	for t := range Templates {
-		for w := range gridOf[t] {
-			gridOf[t][w], ranked[t][w] = 288, 288
-		}
-		for g := range Grids {
-			w := project(&Grids[g], &Templates[t])
-			projected[t][g] = w
-			gridOf[t][w] = uint16(g)
-		}
-		n, r := 0, uint16(0)
-		for w, g := range gridOf[t] {
-			if g == 288 {
-				nonGrid[t][n] = uint16(w)
-				n++
-			} else {
-				rankOf[t][g], ranked[t][r] = r, g
-				r++
+var packedTablesOnce sync.Once
+
+// ensurePackedTables lazily initializes the ~232 KiB packed/rank/base93
+// lookup tables on first codec construction rather than at package init time,
+// avoiding dirty memory writes and startup CPU when Sudoku is unused.
+func ensurePackedTables() {
+	packedTablesOnce.Do(func() {
+		initLayoutTables()
+		for t := range Templates {
+			for w := range gridOf[t] {
+				gridOf[t][w], ranked[t][w] = 288, 288
+			}
+			for g := range Grids {
+				w := project(&Grids[g], &Templates[t])
+				projected[t][g] = w
+				gridOf[t][w] = uint16(g)
+			}
+			n, r := 0, uint16(0)
+			for w, g := range gridOf[t] {
+				if g == 288 {
+					nonGrid[t][n] = uint16(w)
+					n++
+				} else {
+					rankOf[t][g], ranked[t][r] = r, g
+					r++
+				}
 			}
 		}
-	}
+	})
 }
 
 // Dir is a direction of a session.
@@ -178,6 +187,7 @@ type PackedEncoder struct {
 // paddingRate pads per data symbol on average; the rate is clamped to
 // [0, 1].
 func NewPackedEncoder(k Keys, d Dir, l Layout, paddingRate float64) *PackedEncoder {
+	ensurePackedTables()
 	e := &PackedEncoder{grid: k.mapping(d, "tsudoku packed"), ts: k.templates(d, "tsudoku packed"), layout: l}
 	var x uint64
 	e.r, x = newRNG().next()
@@ -299,6 +309,7 @@ type PackedDecoder struct {
 
 // NewPackedDecoder returns the decoder of direction d in layout l.
 func NewPackedDecoder(k Keys, d Dir, l Layout) *PackedDecoder {
+	ensurePackedTables()
 	dc := &PackedDecoder{grid: k.mapping(d, "tsudoku packed"), ts: k.templates(d, "tsudoku packed"), layout: l}
 	dc.rotate()
 	return dc
