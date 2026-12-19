@@ -13,6 +13,12 @@ var DefaultManager *Manager
 
 func init() {
 	DefaultManager = newManager(time.Second)
+	if networkExtension {
+		// Embedded providers read Total and ConnCount on demand. They do not
+		// serve the desktop rate stream, so avoid its per-byte updates and ticker.
+		DefaultManager.disableSampler = true
+		return
+	}
 	go DefaultManager.handle()
 }
 
@@ -35,6 +41,7 @@ func newManager(sampleInterval time.Duration) *Manager {
 
 type Manager struct {
 	connections xsync.Map[string, Tracker]
+	observer    atomic.Pointer[func(FlowSnapshot, bool)]
 
 	// Pad hot upload/download atomic counters to 128-byte cache lines
 	// (Apple Silicon arm64 = 128 B, x86_64 = 64 B) to avoid false sharing
@@ -51,6 +58,7 @@ type Manager struct {
 	downloadBlip   atomic.Int64
 	memory         atomic.Uint64
 	active         atomic.Bool
+	disableSampler bool
 	wakeCh         chan struct{}
 	stopCh         chan struct{}
 	sampleInterval time.Duration
@@ -59,10 +67,17 @@ type Manager struct {
 
 func (m *Manager) Join(c Tracker) {
 	m.connections.Store(c.ID(), c)
+	if observe := m.observer.Load(); observe != nil {
+		(*observe)(SnapshotFlow(c), true)
+	}
 }
 
 func (m *Manager) Leave(c Tracker) {
-	m.connections.Delete(c.ID())
+	if tracker, ok := m.connections.LoadAndDelete(c.ID()); ok {
+		if observe := m.observer.Load(); observe != nil {
+			(*observe)(SnapshotFlow(tracker), false)
+		}
+	}
 }
 
 func (m *Manager) Get(id string) (c Tracker) {
@@ -79,7 +94,7 @@ func (m *Manager) Range(f func(c Tracker) bool) {
 }
 
 func (m *Manager) ensureSamplerRunning() {
-	if m.wakeCh == nil {
+	if m.disableSampler || m.wakeCh == nil {
 		return
 	}
 	if !m.active.Load() && m.active.CompareAndSwap(false, true) {
@@ -94,8 +109,11 @@ func (m *Manager) PushUploaded(size int64) {
 	if size == 0 {
 		return
 	}
-	m.uploadTemp.Add(size)
 	m.uploadTotal.Add(size)
+	if m.disableSampler {
+		return
+	}
+	m.uploadTemp.Add(size)
 	m.ensureSamplerRunning()
 }
 
@@ -103,11 +121,22 @@ func (m *Manager) PushDownloaded(size int64) {
 	if size == 0 {
 		return
 	}
-	m.downloadTemp.Add(size)
 	m.downloadTotal.Add(size)
+	if m.disableSampler {
+		return
+	}
+	m.downloadTemp.Add(size)
 	m.ensureSamplerRunning()
 }
 
+// ConnCount returns the current number of active tracked connections in O(1)
+// without allocating a full Snapshot slice.
+func (m *Manager) ConnCount() int {
+	return m.connections.Size()
+}
+
+// Now reports sampled rates. The default manager in Network Extension
+// builds skips rate sampling. Use Total for cumulative byte counters.
 func (m *Manager) Now() (up int64, down int64) {
 	return m.uploadBlip.Load(), m.downloadBlip.Load()
 }
