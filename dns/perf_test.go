@@ -193,7 +193,7 @@ func TestBackgroundRefreshIsolatesCallerMsgMutation(t *testing.T) {
 
 	// Seed an already-expired entry for a.test.
 	qA := D.Question{Name: "a.test.", Qtype: D.TypeA, Qclass: D.ClassINET}
-	r.cache.SetWithExpire(qA.String(), makeAResponse("a.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
+	r.cache.SetWithExpire(makeQuestionCacheKey(qA), makeAResponse("a.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
 
 	req := new(D.Msg)
 	req.SetQuestion("a.test.", D.TypeA)
@@ -272,7 +272,7 @@ func TestCloneMsgIsolatesEDNS0SubnetSlice(t *testing.T) {
 	}
 	r := NewResolverFromClient(client)
 	q := D.Question{Name: "ecs.test.", Qtype: D.TypeA, Qclass: D.ClassINET}
-	r.cache.SetWithExpire(q.String(), makeAResponse("ecs.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
+	r.cache.SetWithExpire(makeQuestionCacheKey(q), makeAResponse("ecs.test.", "10.0.0.99", 1, false), time.Now().Add(-time.Second))
 
 	req := new(D.Msg)
 	req.SetQuestion("ecs.test.", D.TypeA)
@@ -456,8 +456,8 @@ func BenchmarkPutMsgToCache(b *testing.B) {
 	zero := makeAResponse("zero.example.com.", "93.184.216.34", 0, true)
 	qNormal := normal.Question[0]
 	qZero := zero.Question[0]
-	kNormal := qNormal.String()
-	kZero := qZero.String()
+	kNormal := makeQuestionCacheKey(qNormal)
+	kZero := makeQuestionCacheKey(qZero)
 
 	b.Run("A_with_OPT", func(b *testing.B) {
 		b.ReportAllocs()

@@ -83,16 +83,161 @@ func updateTTL(records []D.RR, ttl uint32) {
 	}
 }
 
+type dnsCacheKey struct {
+	name   string
+	qtype  uint16
+	qclass uint16
+}
+
+func makeDNSCacheKey(name string, qtype, qclass uint16) dnsCacheKey {
+	if len(name) > 1 && name[len(name)-1] == '.' {
+		name = name[:len(name)-1]
+	}
+	return dnsCacheKey{
+		name:   name,
+		qtype:  qtype,
+		qclass: qclass,
+	}
+}
+
+func makeQuestionCacheKey(q D.Question) dnsCacheKey {
+	return makeDNSCacheKey(q.Name, q.Qtype, q.Qclass)
+}
+
+type cachedMsgSlabA1 struct {
+	msg D.Msg
+	q   [1]D.Question
+	rr  [1]D.RR
+	a   D.A
+	ip  [4]byte
+}
+
+type cachedMsgSlabA4 struct {
+	msg D.Msg
+	q   [1]D.Question
+	rr  [4]D.RR
+	a   [4]D.A
+	ip  [4][4]byte
+}
+
+type cachedMsgSlabAAAA1 struct {
+	msg  D.Msg
+	q    [1]D.Question
+	rr   [1]D.RR
+	aaaa D.AAAA
+	ip   [16]byte
+}
+
+type cachedMsgSlabAAAA4 struct {
+	msg  D.Msg
+	q    [1]D.Question
+	rr   [4]D.RR
+	aaaa [4]D.AAAA
+	ip   [4][16]byte
+}
+
+// copyCachedMsg returns a deep, caller-mutable copy of a cached DNS message.
+// For the common 1-question A/AAAA (1..4 answers, no Ns/Extra) case it packs
+// the Msg, Question slice, Answer slice, RR structs, and IP bytes into a single
+// heap allocation (1 alloc instead of 6-8 allocs in miekg/dns.(*Msg).Copy).
+func copyCachedMsg(src *D.Msg) *D.Msg {
+	if src == nil {
+		return nil
+	}
+	nAns := len(src.Answer)
+	if len(src.Question) == 1 && len(src.Ns) == 0 && len(src.Extra) == 0 && nAns >= 1 && nAns <= 4 {
+		switch first := src.Answer[0].(type) {
+		case *D.A:
+			if nAns == 1 && len(first.A) == 4 {
+				slab := new(cachedMsgSlabA1)
+				slab.msg.MsgHdr = src.MsgHdr
+				slab.msg.Compress = src.Compress
+				slab.q[0] = src.Question[0]
+				slab.msg.Question = slab.q[:]
+				slab.a.Hdr = first.Hdr
+				copy(slab.ip[:], first.A)
+				slab.a.A = slab.ip[:]
+				slab.rr[0] = &slab.a
+				slab.msg.Answer = slab.rr[:]
+				return &slab.msg
+			}
+			allA := true
+			for i := 0; i < nAns; i++ {
+				a, ok := src.Answer[i].(*D.A)
+				if !ok || len(a.A) != 4 {
+					allA = false
+					break
+				}
+			}
+			if allA {
+				slab := new(cachedMsgSlabA4)
+				slab.msg.MsgHdr = src.MsgHdr
+				slab.msg.Compress = src.Compress
+				slab.q[0] = src.Question[0]
+				slab.msg.Question = slab.q[:]
+				for i := 0; i < nAns; i++ {
+					a := src.Answer[i].(*D.A)
+					slab.a[i].Hdr = a.Hdr
+					copy(slab.ip[i][:], a.A)
+					slab.a[i].A = slab.ip[i][:]
+					slab.rr[i] = &slab.a[i]
+				}
+				slab.msg.Answer = slab.rr[:nAns]
+				return &slab.msg
+			}
+		case *D.AAAA:
+			if nAns == 1 && len(first.AAAA) == 16 {
+				slab := new(cachedMsgSlabAAAA1)
+				slab.msg.MsgHdr = src.MsgHdr
+				slab.msg.Compress = src.Compress
+				slab.q[0] = src.Question[0]
+				slab.msg.Question = slab.q[:]
+				slab.aaaa.Hdr = first.Hdr
+				copy(slab.ip[:], first.AAAA)
+				slab.aaaa.AAAA = slab.ip[:]
+				slab.rr[0] = &slab.aaaa
+				slab.msg.Answer = slab.rr[:]
+				return &slab.msg
+			}
+			allAAAA := true
+			for i := 0; i < nAns; i++ {
+				aaaa, ok := src.Answer[i].(*D.AAAA)
+				if !ok || len(aaaa.AAAA) != 16 {
+					allAAAA = false
+					break
+				}
+			}
+			if allAAAA {
+				slab := new(cachedMsgSlabAAAA4)
+				slab.msg.MsgHdr = src.MsgHdr
+				slab.msg.Compress = src.Compress
+				slab.q[0] = src.Question[0]
+				slab.msg.Question = slab.q[:]
+				for i := 0; i < nAns; i++ {
+					aaaa := src.Answer[i].(*D.AAAA)
+					slab.aaaa[i].Hdr = aaaa.Hdr
+					copy(slab.ip[i][:], aaaa.AAAA)
+					slab.aaaa[i].AAAA = slab.ip[i][:]
+					slab.rr[i] = &slab.aaaa[i]
+				}
+				slab.msg.Answer = slab.rr[:nAns]
+				return &slab.msg
+			}
+		}
+	}
+	return src.Copy()
+}
+
 // getMsgFromCache returns a cached dns message if it exists, otherwise returns nil.
 // the returned msg is a copy of the original msg, so it can be modified without affecting the original msg.
 func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
-	return getMsgFromCacheByKey(c, q.String(), true)
+	return getMsgFromCacheByKey(c, makeQuestionCacheKey(q), true)
 }
 
-func getMsgFromCacheByKey(c dnsCache, key string, copyMsg bool) (*D.Msg, time.Time, bool) {
+func getMsgFromCacheByKey(c dnsCache, key dnsCacheKey, copyMsg bool) (*D.Msg, time.Time, bool) {
 	msg, expireTime, hit := c.GetWithExpire(key)
 	if copyMsg && msg != nil {
-		msg = msg.Copy() // never modify the original msg
+		msg = copyCachedMsg(msg) // never modify the original msg
 	}
 	return msg, expireTime, hit
 }
@@ -100,10 +245,10 @@ func getMsgFromCacheByKey(c dnsCache, key string, copyMsg bool) (*D.Msg, time.Ti
 // putMsgToCache puts a dns message into the cache.
 // the msg is copied before being stored in the cache, so it can be modified without affecting the original msg.
 func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
-	putMsgToCacheByKey(c, q.String(), q, msg)
+	putMsgToCacheByKey(c, makeQuestionCacheKey(q), q, msg)
 }
 
-func putMsgToCacheByKey(c dnsCache, key string, q D.Question, msg *D.Msg) {
+func putMsgToCacheByKey(c dnsCache, key dnsCacheKey, q D.Question, msg *D.Msg) {
 	// skip dns cache for acme challenge
 	if q.Qtype == D.TypeTXT && strings.HasPrefix(q.Name, "_acme-challenge.") {
 		if log.IsDebugEnabled() {
@@ -152,7 +297,7 @@ func putMsgToCacheByKey(c dnsCache, key string, q D.Question, msg *D.Msg) {
 		src = &shallow
 	}
 
-	cached := src.Copy() // never modify the original msg
+	cached := copyCachedMsg(src) // never modify the original msg
 	c.SetWithExpire(key, cached, time.Now().Add(time.Duration(ttl)*time.Second))
 }
 
@@ -372,6 +517,10 @@ func handleMsgWithEmptyAnswer(r *D.Msg) *D.Msg {
 }
 
 func msgToIP(msg *D.Msg) (ips []netip.Addr) {
+	if len(msg.Answer) == 0 {
+		return nil
+	}
+	ips = make([]netip.Addr, 0, len(msg.Answer))
 	for _, answer := range msg.Answer {
 		var ip netip.Addr
 		switch ans := answer.(type) {

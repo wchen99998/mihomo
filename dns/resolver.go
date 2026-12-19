@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/netip"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -28,8 +27,8 @@ type dnsClient interface {
 }
 
 type dnsCache interface {
-	GetWithExpire(key string) (*D.Msg, time.Time, bool)
-	SetWithExpire(key string, value *D.Msg, expire time.Time)
+	GetWithExpire(key dnsCacheKey) (*D.Msg, time.Time, bool)
+	SetWithExpire(key dnsCacheKey, value *D.Msg, expire time.Time)
 	Clear()
 }
 
@@ -175,7 +174,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		return nil, errors.New("should have one question at least")
 	}
 	q := m.Question[0]
-	key := q.String()
+	key := makeQuestionCacheKey(q)
 	continueFetch := false
 	defer func() {
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -185,7 +184,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 			bgMsg := cloneMsg(m)
 			bgKey := key
 			if len(bgMsg.Question) > 0 {
-				bgKey = bgMsg.Question[0].String()
+				bgKey = makeQuestionCacheKey(bgMsg.Question[0])
 			}
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
@@ -214,12 +213,13 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key string) (msg *D.Msg, err error) {
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key dnsCacheKey) (msg *D.Msg, err error) {
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
 	req := cloneMsg(m) // isolate from caller mutation during async singleflight/retries
 	q := req.Question[0]
+	sfKey := q.String()
 
 	retryNum := 0
 	retryMax := 3
@@ -255,7 +255,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 		return
 	}
 
-	ch := r.group.DoChan(key, fn)
+	ch := r.group.DoChan(sfKey, fn)
 
 	var result singleflight.Result[*D.Msg]
 
@@ -271,7 +271,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(key, fn)
+					r.group.DoChan(sfKey, fn)
 				}
 			}()
 			return nil, ctx.Err()
@@ -280,7 +280,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(key, fn)
+		r.group.DoChan(sfKey, fn)
 	}
 
 	if err == nil {
@@ -395,14 +395,13 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 		}
 	}
 
-	fqdn := D.Fqdn(host)
-	q := D.Question{Name: fqdn, Qtype: dnsType, Qclass: D.ClassINET}
-	key := q.String()
+	key := makeDNSCacheKey(host, dnsType, D.ClassINET)
 	if cached, expireTime, hit := getMsgFromCacheByKey(r.cache, key, false); hit && cached != nil {
 		if log.IsDebugEnabled() {
-			log.Debugln("[DNS] cache hit %s --> %s, expire at %s", strings.TrimRight(fqdn, "."), msgToLogString(cached), expireTime.Format("2006-01-02 15:04:05"))
+			log.Debugln("[DNS] cache hit %s --> %s, expire at %s", key.name, msgToLogString(cached), expireTime.Format("2006-01-02 15:04:05"))
 		}
 		if expireTime.Before(time.Now()) {
+			fqdn := D.Fqdn(host)
 			go func() {
 				query := &D.Msg{}
 				query.SetQuestion(fqdn, dnsType)
@@ -418,6 +417,7 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 		return ips, nil
 	}
 
+	fqdn := D.Fqdn(host)
 	query := &D.Msg{}
 	query.SetQuestion(fqdn, dnsType)
 
@@ -618,9 +618,9 @@ func (config Config) newCache() dnsCache {
 	}
 	switch config.CacheAlgorithm {
 	case "arc":
-		return arc.New(arc.WithSize[string, *D.Msg](config.CacheMaxSize))
+		return arc.New(arc.WithSize[dnsCacheKey, *D.Msg](config.CacheMaxSize))
 	default:
-		return lru.New(lru.WithSize[string, *D.Msg](config.CacheMaxSize), lru.WithStale[string, *D.Msg](true))
+		return lru.New(lru.WithSize[dnsCacheKey, *D.Msg](config.CacheMaxSize), lru.WithStale[dnsCacheKey, *D.Msg](true))
 	}
 }
 
