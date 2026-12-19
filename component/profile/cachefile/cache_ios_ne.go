@@ -23,11 +23,6 @@ type EtagWithHash struct {
 	Time time.Time
 }
 
-type StorageData struct {
-	Data []byte
-	Time time.Time
-}
-
 var defaultCache = &CacheFile{}
 
 func Cache() *CacheFile {

@@ -5,6 +5,7 @@ package memory
 /*
 #include <mach/mach.h>
 #include <os/proc.h>
+#include <stddef.h>
 #include <stdint.h>
 
 static int mihomo_ios_task_vm_info(uint64_t *phys_footprint, uint64_t *virtual_size) {
@@ -13,6 +14,11 @@ static int mihomo_ios_task_vm_info(uint64_t *phys_footprint, uint64_t *virtual_s
 	kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
 	if (kr != KERN_SUCCESS) {
 		return (int)kr;
+	}
+	size_t returned_bytes = (size_t)count * sizeof(integer_t);
+	size_t needed_bytes = offsetof(task_vm_info_data_t, phys_footprint) + sizeof(info.phys_footprint);
+	if (returned_bytes < needed_bytes) {
+		return (int)KERN_FAILURE;
 	}
 	*phys_footprint = (uint64_t)info.phys_footprint;
 	*virtual_size = (uint64_t)info.virtual_size;

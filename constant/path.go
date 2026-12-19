@@ -128,28 +128,18 @@ func (p *path) MMDB() string {
 	if err != nil {
 		return ""
 	}
-	var hashedFallback string
 	for _, fi := range files {
 		if fi.IsDir() {
 			// 目录则直接跳过
 			continue
 		} else {
-			name := fi.Name()
-			if strings.EqualFold(name, "Country.mmdb") ||
-				strings.EqualFold(name, "geoip.db") ||
-				strings.EqualFold(name, "geoip.metadb") {
-				GeoipName = name
-				return P.Join(p.homeDir, name)
-			}
-			lower := strings.ToLower(name)
-			if hashedFallback == "" && strings.HasPrefix(lower, "country-") && strings.HasSuffix(lower, ".mmdb") {
-				hashedFallback = name
+			if strings.EqualFold(fi.Name(), "Country.mmdb") ||
+				strings.EqualFold(fi.Name(), "geoip.db") ||
+				strings.EqualFold(fi.Name(), "geoip.metadb") {
+				GeoipName = fi.Name()
+				return P.Join(p.homeDir, fi.Name())
 			}
 		}
-	}
-	if hashedFallback != "" {
-		GeoipName = hashedFallback
-		return P.Join(p.homeDir, hashedFallback)
 	}
 	return P.Join(p.homeDir, "geoip.metadb")
 }

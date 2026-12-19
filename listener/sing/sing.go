@@ -35,12 +35,11 @@ const UDPTimeout = 5 * time.Minute
 const ICMPTimeout = 10 * time.Second
 
 type ListenerConfig struct {
-	Tunnel                 C.Tunnel
-	Type                   C.Type
-	Additions              []inbound.Addition
-	UDPTimeout             time.Duration
-	MuxOption              MuxOption
-	DestinationAwareUDPNAT bool
+	Tunnel     C.Tunnel
+	Type       C.Type
+	Additions  []inbound.Addition
+	UDPTimeout time.Duration
+	MuxOption  MuxOption
 }
 
 type MuxOption struct {
@@ -222,6 +221,10 @@ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.
 	return nil
 }
 
+func tunUDPNATKey(src netip.AddrPort, dst M.Socksaddr) string {
+	return fmt.Sprintf("%s->%s", src, dst.String())
+}
+
 type localAddr interface {
 	LocalAddr() net.Addr
 }
@@ -254,11 +257,10 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
 		}
 		connID = fmt.Sprintf("%s:%s", connID, key)
 		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
-	} else if h.DestinationAwareUDPNAT || features.IOSNE || runtime.GOOS == "ios" {
+	} else if features.IOSNE || runtime.GOOS == "ios" {
 		// Isolate per-destination UDP routing on iOS TUN so a single source port
 		// reaching distinct rules (e.g. DIRECT vs PROXY) does not pin the first outbound.
-		connID := fmt.Sprintf("%s->%s", key, metadata.Destination.String())
-		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr)
+		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), tunUDPNATKey(key, metadata.Destination), cPacket.rAddr)
 	}
 	if conn, ok := common.Cast[localAddr](sp.writer); ok { // tun does not have real inAddr
 		cPacket.lAddr = conn.LocalAddr()

@@ -566,7 +566,10 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	tcpOld := lo.Map(
 		lo.Keys(tunnelTCPListeners),
 		func(key string, _ int) addrProxy {
-			parts := strings.Split(key, "/")
+			parts := strings.SplitN(key, "/", 3)
+			if len(parts) < 3 {
+				return addrProxy{network: "tcp"}
+			}
 			return addrProxy{
 				network: "tcp",
 				addr:    parts[0],
@@ -578,7 +581,10 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	udpOld := lo.Map(
 		lo.Keys(tunnelUDPListeners),
 		func(key string, _ int) addrProxy {
-			parts := strings.Split(key, "/")
+			parts := strings.SplitN(key, "/", 3)
+			if len(parts) < 3 {
+				return addrProxy{network: "udp"}
+			}
 			return addrProxy{
 				network: "udp",
 				addr:    parts[0],
@@ -611,10 +617,14 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	for _, elm := range needClose {
 		key := fmt.Sprintf("%s/%s/%s", elm.addr, elm.target, elm.proxy)
 		if elm.network == "tcp" {
-			tunnelTCPListeners[key].Close()
+			if l := tunnelTCPListeners[key]; l != nil {
+				_ = l.Close()
+			}
 			delete(tunnelTCPListeners, key)
 		} else {
-			tunnelUDPListeners[key].Close()
+			if l := tunnelUDPListeners[key]; l != nil {
+				_ = l.Close()
+			}
 			delete(tunnelUDPListeners, key)
 		}
 	}
@@ -750,6 +760,23 @@ func Cleanup() {
 	tunMux.Unlock()
 }
 
+func closeAllTunnels() {
+	tunnelMux.Lock()
+	defer tunnelMux.Unlock()
+	for key, l := range tunnelTCPListeners {
+		if l != nil {
+			_ = l.Close()
+		}
+		delete(tunnelTCPListeners, key)
+	}
+	for key, l := range tunnelUDPListeners {
+		if l != nil {
+			_ = l.Close()
+		}
+		delete(tunnelUDPListeners, key)
+	}
+}
+
 // CleanupAll closes the TUN listener and all TCP/UDP/inbound listeners so an
 // in-process session restart starts from a clean slate with no lingering sockets.
 func CleanupAll() {
@@ -762,6 +789,6 @@ func CleanupAll() {
 	ReCreateShadowSocks("", nil)
 	ReCreateVmess("", nil)
 	ReCreateTuic(LC.TuicServer{}, nil)
-	PatchTunnel(nil, nil)
+	closeAllTunnels()
 	PatchInboundListeners(nil, nil, true)
 }

@@ -27,3 +27,20 @@ func TestCleanupClearsLastTunConfForUnchangedRestart(t *testing.T) {
 		t.Fatalf("expected nil LastTunError, got %v", err)
 	}
 }
+
+func TestCleanupAllHandlesSlashInTunnelProxyName(t *testing.T) {
+	tunnelMux.Lock()
+	tunnelTCPListeners["127.0.0.1:1/example.com:80/Region/A"] = nil
+	tunnelUDPListeners["127.0.0.1:1/example.com:53/Region/B/Sub"] = nil
+	tunnelMux.Unlock()
+
+	CleanupAll()
+
+	tunnelMux.Lock()
+	tcpCount := len(tunnelTCPListeners)
+	udpCount := len(tunnelUDPListeners)
+	tunnelMux.Unlock()
+	if tcpCount != 0 || udpCount != 0 {
+		t.Fatalf("expected all tunnel listeners cleared, got tcp=%d udp=%d", tcpCount, udpCount)
+	}
+}

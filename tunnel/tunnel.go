@@ -62,6 +62,9 @@ var (
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
 
+	// ErrSessionClosed is returned when a flow resolves after proxies were cleared during session stop.
+	ErrSessionClosed = errors.New("tunnel session closed")
+
 	findProcessMode = atomic.NewInt32Enum(process.FindProcessStrict)
 
 	snifferDispatcher *sniffer.Dispatcher
@@ -348,9 +351,11 @@ func preHandleMetadata(metadata *C.Metadata) error {
 
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
+		configMux.RLock()
 		var exist bool
 		proxy, exist = proxies[metadata.SpecialProxy]
-		if !exist {
+		configMux.RUnlock()
+		if !exist || proxy == nil {
 			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
 		}
 		return
@@ -417,8 +422,10 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 			}
 		},
 		CheckPassRule: func(adapterName string) bool {
+			configMux.RLock()
 			adapter, ok := proxies[adapterName]
-			if !ok {
+			configMux.RUnlock()
+			if !ok || adapter == nil {
 				return false
 			}
 			for a := adapter; a != nil; a = a.Unwrap(metadata, false) {
@@ -440,12 +447,19 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 
 	switch mode {
 	case Direct:
+		configMux.RLock()
 		proxy = proxies["DIRECT"]
+		configMux.RUnlock()
 	case Global:
+		configMux.RLock()
 		proxy = proxies["GLOBAL"]
+		configMux.RUnlock()
 	// Rule
 	default:
 		proxy, rule, err = match(metadata, helper)
+	}
+	if err == nil && proxy == nil {
+		err = ErrSessionClosed
 	}
 	return
 }
@@ -758,7 +772,10 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 			log.Debugln("[Rule] rematch proxy %s update metadata to rematch-name=%q sub-rule=%q", rematchProxy.Name(), metadata.InName, metadata.SpecialRules)
 			continue
 		}
-		return proxies["DIRECT"], nil, nil
+		if direct := proxies["DIRECT"]; direct != nil {
+			return direct, nil, nil
+		}
+		return nil, nil, ErrSessionClosed
 	}
 }
 

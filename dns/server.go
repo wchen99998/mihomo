@@ -180,6 +180,12 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 		}
 	}
 
+	if s.udpServer == nil && s.tcpServer == nil {
+		// Neither listener bound; leave address empty so retries on the same
+		// address are not short-circuited as already running.
+		server = &Server{}
+		return
+	}
 	address = addr
 	server = s
 }

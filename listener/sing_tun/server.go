@@ -336,7 +336,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		tunName: tunName,
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && l != nil {
 			l.Close()
 			l = nil
 		}

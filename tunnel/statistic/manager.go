@@ -102,8 +102,11 @@ func (m *Manager) PushUploaded(size int64) {
 	if size == 0 {
 		return
 	}
-	m.uploadTemp.Add(size)
 	m.uploadTotal.Add(size)
+	if m.disableSampler {
+		return
+	}
+	m.uploadTemp.Add(size)
 	m.ensureSamplerRunning()
 }
 
@@ -111,9 +114,18 @@ func (m *Manager) PushDownloaded(size int64) {
 	if size == 0 {
 		return
 	}
-	m.downloadTemp.Add(size)
 	m.downloadTotal.Add(size)
+	if m.disableSampler {
+		return
+	}
+	m.downloadTemp.Add(size)
 	m.ensureSamplerRunning()
+}
+
+// ConnCount returns the current number of active tracked connections in O(1)
+// without allocating a full Snapshot slice.
+func (m *Manager) ConnCount() int {
+	return m.connections.Size()
 }
 
 func (m *Manager) Now() (up int64, down int64) {

@@ -126,12 +126,6 @@ func (g *AdmissionGate) Stats() GateStats {
 	}
 }
 
-func (g *AdmissionGate) ResetStats() {
-	g.peak.Store(g.used.Load())
-	g.drops.Store(0)
-	g.acquiredCount.Store(0)
-}
-
 type MemorySnapshot struct {
 	PhysFootprint   uint64        `json:"phys_footprint"`
 	AvailableBytes  uint64        `json:"available_bytes"`

@@ -56,8 +56,10 @@ func ensureShedHook() {
 	shedHookOnce.Do(func() {
 		iosmem.DefaultGovernor.RegisterShedHook(func(level iosmem.PressureLevel) {
 			if level >= iosmem.PressureWarning {
+				mux.Lock()
 				resolver.ClearCache()
 				resolver.ResetConnection()
+				mux.Unlock()
 			}
 		})
 	})
@@ -338,53 +340,36 @@ func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvi
 	return tunnel.UpdateProxies(proxies, providers)
 }
 
-func retireReplacedProviders(oldProviders, newProviders map[string]P.ProxyProvider) {
+func retireReplaced[T comparable](oldProviders, newProviders map[string]T) {
 	if len(oldProviders) == 0 {
 		return
 	}
-	active := make(map[P.ProxyProvider]struct{}, len(newProviders))
+	active := make(map[T]struct{}, len(newProviders))
+	var zero T
 	for _, pd := range newProviders {
-		if pd != nil {
+		if pd != zero {
 			active[pd] = struct{}{}
 		}
 	}
 	for _, pd := range oldProviders {
-		if pd == nil {
+		if pd == zero {
 			continue
 		}
 		if _, stillActive := active[pd]; !stillActive {
-			if closer, ok := pd.(io.Closer); ok {
+			if closer, ok := any(pd).(io.Closer); ok {
 				_ = closer.Close()
 			}
 		}
 	}
 }
 
-func retireReplacedRuleProviders(oldProviders, newProviders map[string]P.RuleProvider) {
-	if len(oldProviders) == 0 {
-		return
-	}
-	active := make(map[P.RuleProvider]struct{}, len(newProviders))
-	for _, pd := range newProviders {
-		if pd != nil {
-			active[pd] = struct{}{}
-		}
-	}
-	for _, pd := range oldProviders {
-		if pd == nil {
-			continue
-		}
-		if _, stillActive := active[pd]; !stillActive {
-			if closer, ok := pd.(io.Closer); ok {
-				_ = closer.Close()
-			}
-		}
-	}
+func retireReplacedProviders(oldProviders, newProviders map[string]P.ProxyProvider) {
+	retireReplaced(oldProviders, newProviders)
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
 	_, _, oldRuleProviders := tunnel.UpdateRules(rules, subRules, ruleProviders)
-	retireReplacedRuleProviders(oldRuleProviders, ruleProviders)
+	retireReplaced(oldRuleProviders, ruleProviders)
 }
 
 func loadProvider[T P.Provider](providers map[string]T) {
@@ -606,6 +591,8 @@ func updateIPTables(cfg *config.Config) {
 // enabling repeatable in-process start -> stop -> start lifecycles (e.g. iOS NE).
 func StopSession() {
 	mux.Lock()
+	defer mux.Unlock()
+
 	tunnel.OnSuspend()
 	outbound.ShutdownTailscale()
 
@@ -641,7 +628,6 @@ func StopSession() {
 	resolver.SetGlobalResolvers(nil, nil, nil)
 	resolver.DefaultHostMapper = nil
 	resolver.DefaultService = nil
-	mux.Unlock()
 }
 
 // ResetForRestart clears any prior Shutdown latch and performs a clean session
@@ -657,20 +643,23 @@ func ResetForRestart() {
 // pages to the OS when the device or NetworkExtension enters sleep.
 func SleepSession() {
 	iface.FlushCache()
-	resolver.ResetConnection()
-	iosmem.DefaultGovernor.Shed(iosmem.PressureNormal)
+	FlushIdle()
 }
 
 // WakeSession refreshes interface and resolver state on wake from sleep.
 func WakeSession() {
 	iface.FlushCache()
+	mux.Lock()
 	resolver.ResetConnection()
+	mux.Unlock()
 }
 
 // FlushIdle drops idle resolver connections and returns unused heap pages
 // without tearing down active streams.
 func FlushIdle() {
+	mux.Lock()
 	resolver.ResetConnection()
+	mux.Unlock()
 	iosmem.DefaultGovernor.Shed(iosmem.PressureNormal)
 }
 

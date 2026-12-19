@@ -1,4 +1,4 @@
-//go:build ios_ne
+//go:build ios && ios_ne
 
 package features
 

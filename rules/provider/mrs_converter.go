@@ -13,16 +13,6 @@ import (
 )
 
 func ConvertToMrs(buf []byte, behavior P.RuleBehavior, format P.RuleFormat, w io.Writer) (err error) {
-	return convertToMrs(buf, behavior, format, w, true)
-}
-
-// CompileToMrs validates buf and always emits MRSv1 binary output (even when the
-// source format is already MrsRule, unlike ConvertToMrs which exports MrsRule to text).
-func CompileToMrs(buf []byte, behavior P.RuleBehavior, format P.RuleFormat, w io.Writer) (err error) {
-	return convertToMrs(buf, behavior, format, w, false)
-}
-
-func convertToMrs(buf []byte, behavior P.RuleBehavior, format P.RuleFormat, w io.Writer, dumpMrsAsText bool) (err error) {
 	strategy := newStrategy(behavior, nil)
 	strategy, err = rulesParse(buf, strategy, format)
 	if err != nil {
@@ -32,7 +22,7 @@ func convertToMrs(buf []byte, behavior P.RuleBehavior, format P.RuleFormat, w io
 		return errors.New("empty rule")
 	}
 	if _strategy, ok := strategy.(mrsRuleStrategy); ok {
-		if format == P.MrsRule && dumpMrsAsText { // export to TextRule
+		if format == P.MrsRule { // export to TextRule
 			_strategy.DumpMrs(func(key string) bool {
 				_, err = fmt.Fprintln(w, key)
 				if err != nil {
